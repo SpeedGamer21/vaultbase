@@ -40,7 +40,7 @@ switch (cmd) {
   case 'server': logToFile().then(() => import('./server.js')).then((m) => m.startServer()).catch(fail); break;
   case 'agent': logToFile().then(() => import('./agent.js')).catch(fail); break;
   case 'cli': process.argv.splice(2, 1); import('./cli.js').catch(fail); break;
-  case 'version': case '--version': case '-v': import('./config.js').then((m) => console.log(m.config.version)).catch(fail); break;
+  case 'version': case '--version': case '-v': import('./version.js').then((m) => console.log(m.VERSION)).catch(fail); break;
   case 'help': case '--help': case '-h': console.log(HELP); break;
   default: console.error(`Unknown command "${cmd}"\n\n${HELP}`); process.exit(2);
 }

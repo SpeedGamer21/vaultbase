@@ -37,6 +37,8 @@ jobs:
         run: |
           ./dist/${{ matrix.file }} version
           ./dist/${{ matrix.file }} help | head -3
+          # version/help must not create a data dir or APP_KEY where they run (the installers call them)
+          mkdir -p empty && (cd empty && ../dist/${{ matrix.file }} version && ../dist/${{ matrix.file }} help >/dev/null) && [ -z "$(ls -A empty)" ]
       - name: End-to-end tests against the binary
         shell: bash
         run: VB_TEST_BINARY=dist/${{ matrix.file }} node --disable-warning=ExperimentalWarning --test test/e2e.test.js

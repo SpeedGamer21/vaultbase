@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { VERSION } from './version.js';
 
 // Minimal .env loader (no dependency). Existing process.env values win.
 function loadDotEnv(file) {
@@ -51,7 +52,7 @@ const port = int('PORT', 2226);
 
 export const config = {
   env,
-  version: '1.0.0',
+  version: VERSION,
   port,
   appUrl: env('APP_URL', `http://localhost:${port}`).replace(/\/$/, ''),
   appKey,
