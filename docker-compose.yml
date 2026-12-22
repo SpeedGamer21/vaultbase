@@ -1,0 +1,22 @@
+services:
+  vaultbase:
+    build: .
+    image: vaultbase:latest
+    container_name: vaultbase
+    restart: unless-stopped
+    ports:
+      - "2226:2226"
+    env_file: .env
+    environment:
+      APP_URL: ${APP_URL:-http://localhost:2226}
+    volumes:
+      - ./data:/data          # SQLite metadata DB + generated APP_KEY (back this up!)
+      - ./backups:/backups    # use "/backups" as the path of a Local volume
+
+  # Optional remote agent, typically deployed in another network:
+  # agent:
+  #   image: vaultbase:latest
+  #   command: agent
+  #   environment:
+  #     VAULTBASE_URL: https://vaultbase.example.com
+  #     VAULTBASE_AGENT_TOKEN: vba_xxx

@@ -1,0 +1,214 @@
+// End-to-end: boots the server against a temp data dir and exercises backups of every type with SQLite
+// (the only engine that needs no external CLI), restores, chain reconstruction, retention and deletion.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vaultbase-e2e-'));
+const PORT = 20000 + Math.floor(Math.random() * 20000);
+const BASE = `http://127.0.0.1:${PORT}`;
+const dbFile = path.join(root, 'app.db');
+const volDir = path.join(root, 'volume');
+let proc, cookie = '';
+
+async function api(method, url, body, headers = {}) {
+  const r = await fetch(BASE + url, { method, headers: { 'content-type': 'application/json', 'x-vaultbase': '1', cookie, ...headers }, body: body ? JSON.stringify(body) : undefined });
+  const set = r.headers.getSetCookie?.() || [];
+  for (const c of set) if (c.startsWith('vb_session=')) cookie = c.split(';')[0];
+  const text = await r.text();
+  let data; try { data = JSON.parse(text); } catch { data = text; }
+  return { status: r.status, data };
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitJob(id, timeout = 30000) {
+  const t = Date.now();
+  for (;;) {
+    const { data } = await api('GET', `/api/v1/jobs/${id}`);
+    if (['completed', 'failed', 'cancelled'].includes(data.status)) {
+      if (data.status !== 'completed') { const logs = await api('GET', `/api/v1/jobs/${id}/logs`); console.log(logs.data.map((l) => l.message).join('\n')); }
+      return data;
+    }
+    if (Date.now() - t > timeout) throw new Error('Job timeout ' + id);
+    await sleep(250);
+  }
+}
+function seed(rows, start = 0) {
+  const d = new DatabaseSync(dbFile);
+  d.exec('CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT, payload TEXT)');
+  const st = d.prepare('INSERT INTO items (id, name, payload) VALUES (?, ?, ?)');
+  d.exec('BEGIN');
+  for (let i = start; i < start + rows; i++) st.run(i, 'item ' + i, 'x'.repeat(200) + i);
+  d.exec('COMMIT'); d.close();
+}
+const count = (file) => { const d = new DatabaseSync(file, { readOnly: true }); const n = d.prepare('SELECT COUNT(*) n FROM items').get().n; d.close(); return n; };
+
+before(async () => {
+  seed(20000);
+  proc = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'src/server.js'], {
+    env: { ...process.env, PORT: String(PORT), DATA_DIR: path.join(root, 'data'), APP_URL: BASE, UPLOAD_RETRY_DELAYS: '1', WORKER_CONCURRENCY: '2' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  proc.stderr.on('data', (d) => process.stderr.write('[server] ' + d));
+  for (let i = 0; i < 50; i++) { try { if ((await fetch(BASE + '/health')).ok) return; } catch { /* booting */ } await sleep(200); }
+  throw new Error('server did not start');
+});
+after(() => { proc?.kill(); try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* windows locks */ } });
+
+let serverId, volumeId, planId;
+const ids = {};
+
+test('setup, login state, meta', async () => {
+  assert.equal((await api('GET', '/api/auth/state')).data.setup_required, true);
+  const r = await api('POST', '/api/auth/setup', { name: 'Admin', email: 'admin@example.com', password: 'supersecret', org_name: 'Acme' });
+  assert.equal(r.status, 201);
+  const s = await api('GET', '/api/auth/state');
+  assert.equal(s.data.user.email, 'admin@example.com');
+  assert.ok(s.data.abilities.includes('manage-users'));
+  const m = await api('GET', '/api/v1/meta');
+  assert.ok(m.data.db_types.postgres && m.data.volume_types.s3 && m.data.backup_types.differential);
+});
+
+test('CSRF header is required for cookie sessions', async () => {
+  const r = await fetch(BASE + '/api/v1/volumes', { method: 'POST', headers: { 'content-type': 'application/json', cookie }, body: '{}' });
+  assert.equal(r.status, 403);
+});
+
+test('create volume, server, plan', async () => {
+  const v = await api('POST', '/api/v1/volumes', { name: 'Local', type: 'local', path: volDir });
+  assert.equal(v.status, 201, JSON.stringify(v.data)); volumeId = v.data.id;
+  assert.equal((await api('POST', `/api/v1/volumes/${volumeId}/test`)).data.ok, true);
+  const s = await api('POST', '/api/v1/database-servers', { name: 'App SQLite', type: 'sqlite', paths: [dbFile] });
+  assert.equal(s.status, 201, JSON.stringify(s.data)); serverId = s.data.id;
+  const t = await api('POST', `/api/v1/database-servers/${serverId}/test`);
+  assert.equal(t.data.ok, true, JSON.stringify(t.data));
+  assert.deepEqual((await api('GET', `/api/v1/database-servers/${serverId}/databases`)).data, [dbFile]);
+  const p = await api('POST', '/api/v1/backup-plans', {
+    server_id: serverId, name: 'Nightly', databases: [dbFile], volume_ids: [volumeId], compression: 'zstd', encrypted: true, strategy: 'delta',
+    schedules: [{ type: 'full', cron: '0 2 * * 0' }, { type: 'differential', cron: '0 2 * * 1-6' }, { type: 'incremental', cron: '0 * * * *' }],
+    retention: { mode: 'gfs', daily: 7, weekly: 4, monthly: 12, snapshots_keep: 2 },
+  });
+  assert.equal(p.status, 201, JSON.stringify(p.data)); planId = p.data.id;
+  assert.ok(p.data.schedules[0].next);
+  const bad = await api('POST', '/api/v1/backup-plans', { server_id: serverId, databases: [dbFile], volume_ids: [volumeId], strategy: 'native' });
+  assert.equal(bad.status, 422);
+});
+
+async function run(type) {
+  const r = await api('POST', `/api/v1/backup-plans/${planId}/run`, { type });
+  assert.equal(r.status, 202, JSON.stringify(r.data));
+  const job = await waitJob(r.data[0].id);
+  assert.equal(job.status, 'completed', job.error);
+  return (await api('GET', `/api/v1/snapshots/${job.snapshot_id}`)).data;
+}
+
+test('incremental without a full is promoted to full', async () => {
+  const s = await run('incremental');
+  assert.equal(s.backup_type, 'full'); assert.equal(s.method, 'dump'); assert.ok(s.encrypted);
+  ids.full = s.id;
+});
+
+test('incremental, differential and snapshot chain', async () => {
+  seed(500, 20000);
+  const inc1 = await run('incremental');
+  assert.equal(inc1.backup_type, 'incremental'); assert.equal(inc1.method, 'delta'); assert.equal(inc1.parent_id, ids.full);
+  const full = (await api('GET', `/api/v1/snapshots/${ids.full}`)).data;
+  assert.ok(inc1.size < full.size, `incremental (${inc1.size}) should be smaller than full (${full.size})`);
+  ids.inc1 = inc1.id;
+
+  seed(500, 20500);
+  const inc2 = await run('incremental');
+  assert.equal(inc2.parent_id, ids.inc1); assert.equal(inc2.chain.length, 3);
+  ids.inc2 = inc2.id;
+
+  seed(500, 21000);
+  const diff = await run('differential');
+  assert.equal(diff.backup_type, 'differential'); assert.equal(diff.parent_id, ids.full); assert.equal(diff.chain.length, 2);
+  ids.diff = diff.id;
+
+  const inc3 = await run('incremental');
+  assert.equal(inc3.parent_id, ids.diff); assert.equal(inc3.chain.length, 3);
+  ids.inc3 = inc3.id;
+
+  const snap = await run('snapshot');
+  assert.equal(snap.backup_type, 'snapshot'); assert.equal(snap.method, 'snapshot');
+  ids.snap = snap.id;
+});
+
+test('restore each type into new files and verify row counts', async () => {
+  const cases = [['full', 20000], ['inc1', 20500], ['inc2', 21000], ['diff', 21500], ['inc3', 21500], ['snap', 21500]];
+  for (const [k, expected] of cases) {
+    const target = path.join(root, `restored-${k}.db`);
+    const r = await api('POST', `/api/v1/snapshots/${ids[k]}/restore`, { target_server_id: serverId, target_database: target });
+    assert.equal(r.status, 202, JSON.stringify(r.data));
+    const job = await waitJob(r.data.id);
+    assert.equal(job.status, 'completed', `${k}: ${job.error}`);
+    assert.equal(count(target), expected, `row count after restoring ${k}`);
+  }
+});
+
+test('raw download reconstructs the exact database file', async () => {
+  const r = await fetch(`${BASE}/api/v1/snapshots/${ids.inc2}/download?format=raw`, { headers: { cookie } });
+  assert.equal(r.status, 200);
+  const file = path.join(root, 'dl.sqlite');
+  fs.writeFileSync(file, Buffer.from(await r.arrayBuffer()));
+  assert.equal(count(file), 21000);
+  const a = await fetch(`${BASE}/api/v1/snapshots/${ids.full}/download`, { headers: { cookie } });
+  assert.equal(a.status, 200);
+  assert.match(a.headers.get('content-disposition'), /\.sqlite\.zst\.enc/);
+});
+
+test('deleting a base requires cascade', async () => {
+  const r = await api('DELETE', `/api/v1/snapshots/${ids.full}`);
+  assert.equal(r.status, 409);
+});
+
+test('locking protects a chain, unlocking allows cascade delete', async () => {
+  await api('POST', `/api/v1/snapshots/${ids.inc1}/lock`, { locked: true });
+  const full = (await api('GET', `/api/v1/snapshots/${ids.full}`)).data;
+  assert.equal(full.locked, true, 'locking inc1 locks its base');
+  const r = await api('DELETE', `/api/v1/snapshots/${ids.inc3}`);
+  assert.equal(r.status, 202);
+  await waitJob(r.data.job_id);
+  assert.equal((await api('GET', `/api/v1/snapshots/${ids.inc3}`)).status, 404);
+});
+
+test('verify files flags missing artifacts', async () => {
+  const snap = (await api('GET', `/api/v1/snapshots/${ids.snap}`)).data;
+  fs.rmSync(path.join(volDir, snap.copies[0].path));
+  const j = await api('POST', '/api/v1/verify-files');
+  await waitJob(j.data.id);
+  assert.equal((await api('GET', `/api/v1/snapshots/${ids.snap}`)).data.file_missing, true);
+  const dash = await api('GET', '/api/v1/dashboard');
+  assert.equal(dash.data.missing, 1);
+  assert.ok(dash.data.by_type.length >= 3);
+});
+
+test('API tokens, roles and MCP', async () => {
+  const t = await api('POST', '/api/v1/tokens', { name: 'ci' });
+  assert.equal(t.status, 201);
+  const H = { authorization: 'Bearer ' + t.data.token, cookie: '' };
+  const list = await fetch(BASE + '/api/v1/database-servers', { headers: H });
+  assert.equal(list.status, 200);
+  const mcp = await fetch(BASE + '/mcp', { method: 'POST', headers: { ...H, 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_backups', arguments: { limit: 3 } } }) });
+  const mj = await mcp.json();
+  assert.equal(JSON.parse(mj.result.content[0].text).length, 3);
+  const roles = await api('GET', '/api/v1/roles');
+  assert.deepEqual(roles.data.filter((r) => r.is_system).map((r) => r.name).sort(), ['admin', 'member', 'operator', 'viewer']);
+});
+
+test('2FA enrolment and login challenge', async () => {
+  const { totp } = await import('../src/crypto.js');
+  const setup = await api('POST', '/api/v1/profile/2fa/setup');
+  const en = await api('POST', '/api/v1/profile/2fa/enable', { code: totp(setup.data.secret) });
+  assert.equal(en.data.recovery_codes.length, 8);
+  await api('POST', '/api/auth/logout'); cookie = '';
+  const l = await api('POST', '/api/auth/login', { email: 'admin@example.com', password: 'supersecret' });
+  assert.equal(l.data.two_factor_required, true);
+  assert.equal((await api('GET', '/api/v1/profile')).status, 401);
+  assert.equal((await api('POST', '/api/auth/2fa', { code: en.data.recovery_codes[0] })).status, 200);
+  assert.equal((await api('GET', '/api/v1/profile')).status, 200);
+});
