@@ -51,7 +51,7 @@ const port = int('PORT', 2226);
 
 export const config = {
   env,
-  version: '1.1.0',
+  version: '1.0.0',
   port,
   appUrl: env('APP_URL', `http://localhost:${port}`).replace(/\/$/, ''),
   appKey,
