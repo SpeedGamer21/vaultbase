@@ -31,6 +31,7 @@ notifications, SSO, 2FA, roles, a REST API and an MCP server.
 - [Highlights](#highlights)
 - [Screenshots](#screenshots)
 - [Quick start](#quick-start)
+  - [Standalone binary: Linux and Windows](#standalone-binary-linux-systemd-and-windows-exe)
 - [User guide](#user-guide)
   - [1. Add a storage volume](#1-add-a-storage-volume)
   - [2. Add a database server](#2-add-a-database-server)
@@ -101,6 +102,93 @@ docker compose up -d --build
 ```
 
 Open **http://localhost:2226** and create the first account. It becomes the super admin.
+
+### Standalone binary: Linux (systemd) and Windows (.exe)
+
+No Docker and no Node.js needed: Vaultbase ships as one self-contained executable per platform.
+Download it from the [latest release](https://github.com/SpeedGamer21/vaultbase/releases/latest).
+
+| Platform | File |
+|---|---|
+| Linux x86_64 (glibc 2.28+: Debian 10+, Ubuntu 20.04+, RHEL/Rocky/Alma 8+, SUSE 15+) | `vaultbase-linux-x64` |
+| Linux ARM64 (Raspberry Pi OS 64-bit, Graviton, Ampere…) | `vaultbase-linux-arm64` |
+| Windows 10/11, Server 2016+ (x64) | `vaultbase-win-x64.exe` |
+
+The binary runs the server, the agent and the CLI:
+
+```text
+vaultbase [server]        web UI + API + job worker + scheduler
+vaultbase agent           remote agent (VAULTBASE_URL, VAULTBASE_AGENT_TOKEN)
+vaultbase cli <command>   user:reset-password, user:disable-2fa, key:generate, …
+vaultbase version
+```
+
+It reads its settings from environment variables, a `.env` file in the working directory, or the file named by `VAULTBASE_ENV_FILE`.
+Database client tools (`mysqldump`, `pg_dump`, `mongodump`…) are **not** inside the binary: install the ones for your engines.
+
+#### Linux: install as a systemd service
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/SpeedGamer21/vaultbase/main/deploy/linux/install.sh | sudo bash -s -- \
+  --url https://backup.example.com --with-clients
+```
+
+The installer:
+
+- downloads the binary for your CPU and checks it against the release's `SHA256SUMS`;
+- creates a `vaultbase` system user, `/var/lib/vaultbase` (data, with `backups/` for a Local volume) and `/etc/vaultbase/vaultbase.env` with a generated `APP_KEY`;
+- installs a hardened `vaultbase.service` (read-only OS, private `/tmp`, restart on failure) and starts it.
+
+Options: `--port`, `--url`, `--version vX.Y.Z`, `--binary ./vaultbase-linux-x64` (offline install),
+`--with-clients` (apt, dnf or zypper), `--no-start`. **Upgrade** by running it again: the config and data are kept.
+Remove with `--uninstall`, add `--purge` to also delete the config and data.
+
+```bash
+systemctl status vaultbase          # state
+journalctl -u vaultbase -f          # logs
+sudo -u vaultbase VAULTBASE_ENV_FILE=/etc/vaultbase/vaultbase.env vaultbase cli user:reset-password admin@example.com
+```
+
+Local volumes outside `/var/lib/vaultbase` must be writable by the `vaultbase` user and added with
+`systemctl edit vaultbase` → `[Service]` `ReadWritePaths=/mnt/backups`.
+
+#### Windows: install the .exe
+
+From an **elevated** PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/SpeedGamer21/vaultbase/main/deploy/windows/install.ps1 -OutFile install.ps1
+.\install.ps1 -AppUrl http://backup-server:2226 -OpenFirewall
+```
+
+The installer puts `vaultbase.exe` in `C:\Program Files\Vaultbase`, and data, config (`.env` with a generated `APP_KEY`)
+and `vaultbase.log` in `C:\ProgramData\Vaultbase` (readable only by SYSTEM and Administrators).
+It registers a **Vaultbase** scheduled task that starts at boot as SYSTEM and restarts on failure.
+Control it with `Start-ScheduledTask Vaultbase` / `Stop-ScheduledTask Vaultbase`.
+
+Options: `-Port`, `-AppUrl`, `-OpenFirewall`, `-Version vX.Y.Z`, `-Binary .\vaultbase-win-x64.exe` (offline install), `-NoStart`.
+Re-run it to **upgrade**. Remove with `-Uninstall`, add `-Purge` to also delete the data.
+
+To just try it, double-click `vaultbase-win-x64.exe` (or run it from a terminal) and open http://localhost:2226. Data goes to a `data` folder next to where you started it.
+Install the client tools you need (PostgreSQL, MySQL/MariaDB, MongoDB Database Tools, sqlcmd) and make sure they are on `PATH`.
+
+#### Agents
+
+Both installers also set up a remote agent instead of the server:
+
+```bash
+sudo bash install.sh --agent --server-url https://backup.example.com --token vba_xxx
+```
+```powershell
+.\install.ps1 -Agent -ServerUrl https://backup.example.com -Token vba_xxx
+```
+
+#### Build the binary yourself
+
+```bash
+npm ci
+npm run build:binary      # needs Node.js 25.5+; writes dist/vaultbase or dist/vaultbase.exe for this platform
+```
 
 ### Kubernetes (Helm)
 

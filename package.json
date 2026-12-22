@@ -1,6 +1,6 @@
 {
   "name": "vaultbase",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Self-hosted database backup manager: full, incremental, differential and snapshot backups for MySQL, MariaDB, PostgreSQL, SQL Server, MongoDB, SQLite, Firebird, Redis and Valkey.",
   "type": "module",
   "main": "src/server.js",
@@ -8,10 +8,11 @@
     "node": ">=22.16"
   },
   "scripts": {
-    "start": "node --disable-warning=ExperimentalWarning src/server.js",
+    "start": "node --disable-warning=ExperimentalWarning src/main.js",
     "agent": "node --disable-warning=ExperimentalWarning src/agent.js",
     "cli": "node --disable-warning=ExperimentalWarning src/cli.js",
-    "test": "node --disable-warning=ExperimentalWarning --test \"test/**/*.test.js\""
+    "test": "node --disable-warning=ExperimentalWarning --test \"test/**/*.test.js\"",
+    "build:binary": "node scripts/build-binary.mjs"
   },
   "license": "MIT",
   "dependencies": {
@@ -45,5 +46,8 @@
     "incremental-backup",
     "differential-backup",
     "self-hosted"
-  ]
+  ],
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
 }

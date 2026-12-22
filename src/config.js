@@ -13,6 +13,8 @@ function loadDotEnv(file) {
     if (process.env[m[1]] === undefined) process.env[m[1]] = v;
   }
 }
+// VAULTBASE_ENV_FILE (set by the Linux and Windows installers) first, then ./.env
+if (process.env.VAULTBASE_ENV_FILE) loadDotEnv(path.resolve(process.env.VAULTBASE_ENV_FILE));
 loadDotEnv(path.resolve(process.cwd(), '.env'));
 
 const env = (k, d) => (process.env[k] === undefined || process.env[k] === '' ? d : process.env[k]);
@@ -49,7 +51,7 @@ const port = int('PORT', 2226);
 
 export const config = {
   env,
-  version: '1.0.0',
+  version: '1.1.0',
   port,
   appUrl: env('APP_URL', `http://localhost:${port}`).replace(/\/$/, ''),
   appKey,

@@ -15,8 +15,8 @@ import { recoveryRoutes } from './api/recovery.js';
 import { metricsScope, renderMetrics } from './api/metrics.js';
 import { startQueue, stopQueue } from './jobs/queue.js';
 import { reloadSchedules, stopSchedules } from './jobs/scheduler.js';
+import { publicDir } from './assets.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
 seedRoles();
 
 export function createApp() {
@@ -54,7 +54,7 @@ export function createApp() {
   app.get('/api/openapi.json', (req, res) => res.json(openapi(docs)));
   app.get('/docs/api', (req, res) => res.type('html').send(apiDocsPage()));
 
-  const pub = path.join(__dirname, '..', 'public');
+  const pub = publicDir();
   app.use(express.static(pub, { index: false, maxAge: 0 /* revalidate by ETag: an upgrade never runs a stale UI */ }));
   const indexHtml = fs.readFileSync(path.join(pub, 'index.html'), 'utf8').replace('<!--ANALYTICS-->', config.analyticsSnippet || '');
   app.get('/', (req, res) => res.type('html').send(indexHtml));
@@ -95,7 +95,8 @@ function apiDocsPage() {
 document.getElementById('d').innerHTML=Object.entries(g).map(([t,es])=>'<h2>'+t+'</h2><table class="table">'+es.map(([m,p,o])=>'<tr><td><span class="badge m-'+m+'">'+m.toUpperCase()+'</span></td><td><code>'+p+'</code></td><td>'+o.summary.replace(/</g,'&lt;')+(o.description?'<br><small class="muted">'+o.description+'</small>':'')+'</td></tr>').join('')+'</table>').join('')})</script></body></html>`;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+/** Start the HTTP server, and the queue worker and scheduler unless ENABLE_QUEUE_WORKER=false. */
+export function startServer() {
   const app = createApp();
   const server = app.listen(config.port, () => {
     console.log(`[vaultbase] ${config.version} listening on ${config.appUrl} (port ${config.port}), data in ${config.dataDir}`);
@@ -104,4 +105,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   if (config.enableWorker) { startQueue(); reloadSchedules(); }
   const shutdown = () => { console.log('[vaultbase] shutting down'); stopSchedules(); stopQueue(); server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 5000).unref(); };
   process.on('SIGINT', shutdown); process.on('SIGTERM', shutdown);
+  return server;
 }
+
+// `node src/server.js` (src/main.js and the executables call startServer themselves)
+const self = import.meta.url ? fileURLToPath(import.meta.url) : null;
+if (!globalThis.__VB_MAIN__ && self && process.argv[1] && path.resolve(process.argv[1]) === self) startServer();

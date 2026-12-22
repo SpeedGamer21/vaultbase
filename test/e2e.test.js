@@ -48,7 +48,9 @@ const count = (file) => { const d = new DatabaseSync(file, { readOnly: true }); 
 
 before(async () => {
   seed(20000);
-  proc = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'src/server.js'], {
+  // VB_TEST_BINARY=dist/vaultbase(.exe) runs the same suite against the standalone executable.
+  const bin = process.env.VB_TEST_BINARY ? [path.resolve(process.env.VB_TEST_BINARY), ['server']] : [process.execPath, ['--disable-warning=ExperimentalWarning', 'src/server.js']];
+  proc = spawn(bin[0], bin[1], {
     env: { ...process.env, PORT: String(PORT), DATA_DIR: path.join(root, 'data'), APP_URL: BASE, UPLOAD_RETRY_DELAYS: '1', WORKER_CONCURRENCY: '2', METRICS_TOKEN: 'test-metrics-token' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });

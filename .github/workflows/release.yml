@@ -1,0 +1,111 @@
+name: Binaries
+
+# Standalone executables (Linux x64/arm64, Windows x64). Every push builds them and runs the end-to-end suite and the
+# installers against them; a version tag (vX.Y.Z) also publishes them as a GitHub release.
+on:
+  push:
+    branches: [main, 'feature/**', 'fix/**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: linux-x64, file: vaultbase }
+          - { os: ubuntu-22.04-arm, target: linux-arm64, file: vaultbase }
+          - { os: windows-latest, target: win-x64, file: vaultbase.exe }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - run: npm run build:binary
+      - name: Smoke test
+        shell: bash
+        run: |
+          ./dist/${{ matrix.file }} version
+          ./dist/${{ matrix.file }} help | head -3
+      - name: End-to-end tests against the binary
+        shell: bash
+        run: VB_TEST_BINARY=dist/${{ matrix.file }} node --disable-warning=ExperimentalWarning --test test/e2e.test.js
+
+      - name: Linux installer (systemd)
+        if: runner.os == 'Linux'
+        run: |
+          sudo bash deploy/linux/install.sh --binary dist/vaultbase --port 2299 --url http://127.0.0.1:2299
+          systemctl is-active vaultbase
+          curl -fs http://127.0.0.1:2299/health
+          sudo test -f /etc/vaultbase/vaultbase.env
+          sudo grep -q '^APP_KEY=base64:' /etc/vaultbase/vaultbase.env
+          key=$(sudo grep '^APP_KEY=' /etc/vaultbase/vaultbase.env)
+          # upgrade in place keeps the config
+          sudo bash deploy/linux/install.sh --binary dist/vaultbase
+          [ "$key" = "$(sudo grep '^APP_KEY=' /etc/vaultbase/vaultbase.env)" ]
+          curl -fs http://127.0.0.1:2299/health
+          # CLI as the service user
+          sudo -u vaultbase env VAULTBASE_ENV_FILE=/etc/vaultbase/vaultbase.env /usr/local/bin/vaultbase cli key:generate | grep -q base64:
+          sudo bash deploy/linux/install.sh --uninstall --purge
+          ! systemctl is-active vaultbase
+          [ ! -e /usr/local/bin/vaultbase ] && [ ! -e /var/lib/vaultbase ]
+
+      - name: Windows installer (scheduled task)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\deploy\windows\install.ps1 -Binary dist\vaultbase.exe -Port 2299 -AppUrl http://127.0.0.1:2299
+          (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:2299/health).Content
+          if (-not (Select-String -Path "$env:ProgramData\Vaultbase\.env" -Pattern '^APP_KEY=base64:')) { throw 'no APP_KEY' }
+          $key = (Select-String -Path "$env:ProgramData\Vaultbase\.env" -Pattern '^APP_KEY=').Line
+          .\deploy\windows\install.ps1 -Binary dist\vaultbase.exe
+          if ($key -ne (Select-String -Path "$env:ProgramData\Vaultbase\.env" -Pattern '^APP_KEY=').Line) { throw 'upgrade replaced the APP_KEY' }
+          (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:2299/health).Content
+          if (-not (Select-String -Path "$env:ProgramData\Vaultbase\vaultbase.log" -Pattern 'listening on')) { throw 'no log file' }
+          .\deploy\windows\install.ps1 -Uninstall -Purge
+          if (Get-ScheduledTask -TaskName Vaultbase -ErrorAction SilentlyContinue) { throw 'task still registered' }
+          if (Test-Path "$env:ProgramFiles\Vaultbase") { throw 'exe still installed' }
+
+      - name: Name the artifact
+        shell: bash
+        run: |
+          ext=""; [ "${{ runner.os }}" = Windows ] && ext=.exe
+          mv "dist/${{ matrix.file }}" "dist/vaultbase-${{ matrix.target }}$ext"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vaultbase-${{ matrix.target }}
+          path: dist/vaultbase-${{ matrix.target }}*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp deploy/linux/install.sh out/install.sh
+          cp deploy/windows/install.ps1 out/install.ps1
+          cd out && sha256sum vaultbase-* install.sh install.ps1 > SHA256SUMS && cat SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --title "Vaultbase $GITHUB_REF_NAME" --generate-notes \
+            vaultbase-linux-x64 vaultbase-linux-arm64 vaultbase-win-x64.exe install.sh install.ps1 SHA256SUMS
