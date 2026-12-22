@@ -49,7 +49,7 @@ const count = (file) => { const d = new DatabaseSync(file, { readOnly: true }); 
 before(async () => {
   seed(20000);
   proc = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'src/server.js'], {
-    env: { ...process.env, PORT: String(PORT), DATA_DIR: path.join(root, 'data'), APP_URL: BASE, UPLOAD_RETRY_DELAYS: '1', WORKER_CONCURRENCY: '2' },
+    env: { ...process.env, PORT: String(PORT), DATA_DIR: path.join(root, 'data'), APP_URL: BASE, UPLOAD_RETRY_DELAYS: '1', WORKER_CONCURRENCY: '2', METRICS_TOKEN: 'test-metrics-token' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   proc.stderr.on('data', (d) => process.stderr.write('[server] ' + d));
@@ -211,4 +211,159 @@ test('2FA enrolment and login challenge', async () => {
   assert.equal((await api('GET', '/api/v1/profile')).status, 401);
   assert.equal((await api('POST', '/api/auth/2fa', { code: en.data.recovery_codes[0] })).status, 200);
   assert.equal((await api('GET', '/api/v1/profile')).status, 200);
+});
+
+// ---------------------------------------------------------------- added features
+const counts = (file, table) => { const d = new DatabaseSync(file, { readOnly: true }); try { return d.prepare(`SELECT COUNT(*) n FROM "${table}"`).get().n; } finally { d.close(); } };
+const tablesOf = (file) => { const d = new DatabaseSync(file, { readOnly: true }); try { return d.prepare("SELECT name FROM sqlite_master WHERE type IN ('table','index') ORDER BY name").all().map((r) => r.name); } finally { d.close(); } };
+async function restoreJob(id, body) {
+  const r = await api('POST', `/api/v1/snapshots/${id}/restore`, body);
+  assert.equal(r.status, 202, JSON.stringify(r.data));
+  return waitJob(r.data.id);
+}
+
+test('table-level restore replaces one table and leaves the rest alone', async () => {
+  const d = new DatabaseSync(dbFile); d.exec('CREATE INDEX IF NOT EXISTS items_name ON items(name)'); d.close();
+  const base = (await run('full')).id; ids.withIndex = base;
+  const target = path.join(root, 'selective.db');
+  const t = new DatabaseSync(target);
+  t.exec('CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, payload TEXT); INSERT INTO items VALUES (1, \'stale\', \'x\'); CREATE TABLE keepme (v TEXT); INSERT INTO keepme VALUES (\'live\');');
+  t.close();
+  const job = await restoreJob(base, { target_server_id: serverId, target_database: target, options: { tables: ['items'] } });
+  assert.equal(job.status, 'completed', job.error);
+  assert.equal(counts(target, 'items'), count(dbFile));
+  assert.equal(counts(target, 'keepme'), 1, 'other tables survive');
+  assert.ok(tablesOf(target).includes('items_name'), 'indexes come along');
+});
+
+test('table-level restore side by side with a suffix', async () => {
+  const target = path.join(root, 'selective.db');
+  const job = await restoreJob(ids.withIndex, { target_server_id: serverId, target_database: target, options: { tables: 'items', rename_suffix: '_restored' } });
+  assert.equal(job.status, 'completed', job.error);
+  assert.equal(counts(target, 'items_restored'), count(dbFile));
+  assert.ok(tablesOf(target).includes('items_name_restored'));
+  const bad = await api('POST', `/api/v1/snapshots/${ids.withIndex}/restore`, { target_server_id: serverId, target_database: target, options: { tables: ['items'], rename_suffix: 'no spaces!' } });
+  assert.equal(bad.status, 422);
+});
+
+test('masked restore rewrites sensitive columns', async () => {
+  const target = path.join(root, 'masked.db');
+  const job = await restoreJob(ids.withIndex, { target_server_id: serverId, target_database: target, options: { mask: [{ table: 'items', column: 'name', method: 'email' }, { table: 'items', column: 'payload', method: 'hash' }] } });
+  assert.equal(job.status, 'completed', job.error);
+  const d = new DatabaseSync(target, { readOnly: true });
+  const rows = d.prepare('SELECT name, payload FROM items LIMIT 50').all();
+  const distinct = d.prepare('SELECT COUNT(DISTINCT payload) n FROM items').get().n;
+  d.close();
+  assert.ok(rows.every((r) => /^user_[0-9a-f]{10}@example\.invalid$/.test(r.name)), rows[0].name);
+  assert.ok(rows.every((r) => /^[0-9a-f]{64}$/.test(r.payload)));
+  assert.equal(distinct, count(dbFile), 'hash keeps values distinct');
+  const bad = await api('POST', `/api/v1/snapshots/${ids.withIndex}/restore`, { target_server_id: serverId, target_database: target, options: { mask: [{ table: 'items', column: 'name', method: 'scramble' }] } });
+  assert.equal(bad.status, 422);
+});
+
+test('restore drills pass, fail and clean up', async () => {
+  const scratch = path.join(root, 'drill.db');
+  const good = await api('POST', '/api/v1/drills', {
+    name: 'Nightly proof', source_server_id: serverId, source_database: dbFile, target_server_id: serverId, target_database: scratch, cron: '0 5 * * *',
+    checks: [{ kind: 'min_tables', value: 1 }, { kind: 'query', sql: 'SELECT COUNT(*) FROM items', op: '>=', value: 20000 }, { kind: 'max_age_hours', value: 2 }],
+  });
+  assert.equal(good.status, 201, JSON.stringify(good.data));
+  assert.ok(good.data.next);
+  const run1 = await api('POST', `/api/v1/drills/${good.data.id}/run`);
+  const j1 = await waitJob(run1.data.id);
+  assert.equal(j1.status, 'completed', j1.error);
+  assert.equal(j1.result.passed, true);
+  assert.equal(j1.result.checks.length, 4);
+  assert.ok(j1.result.tables.find((t) => t.name === 'items').rows >= 20000);
+  assert.equal(fs.existsSync(scratch), false, 'scratch copy dropped');
+
+  const bad = await api('POST', '/api/v1/drills', { name: 'Wrong count', source_server_id: serverId, source_database: dbFile, target_server_id: serverId, target_database: scratch, checks: [{ kind: 'query', sql: 'SELECT COUNT(*) FROM items', op: '=', value: 5 }] });
+  const j2 = await waitJob((await api('POST', `/api/v1/drills/${bad.data.id}/run`)).data.id);
+  assert.equal(j2.status, 'failed');
+  assert.match(j2.error, /1 check\(s\) failed/);
+  const list = (await api('GET', '/api/v1/drills')).data;
+  assert.equal(list.find((x) => x.id === good.data.id).last_status, 'passed');
+  assert.equal(list.find((x) => x.id === bad.data.id).last_status, 'failed');
+  const writes = await api('POST', '/api/v1/drills', { name: 'w', source_server_id: serverId, source_database: dbFile, target_server_id: serverId, target_database: dbFile, checks: [] });
+  assert.equal(writes.status, 422, 'target must differ from source');
+  const dash = (await api('GET', '/api/v1/dashboard')).data;
+  assert.equal(dash.drills.n, 2); assert.equal(dash.drills.failed, 1);
+});
+
+test('replica volumes, copy to volume and self-healing copies', async () => {
+  const vol2Dir = path.join(root, 'volume2');
+  const v2 = await api('POST', '/api/v1/volumes', { name: 'Offsite', type: 'local', path: vol2Dir, bandwidth_limit_mbps: 400 });
+  assert.equal(v2.status, 201, JSON.stringify(v2.data));
+  const p = await api('PATCH', `/api/v1/backup-plans/${planId}`, { replica_volume_ids: [v2.data.id], replicate_existing: false });
+  assert.equal(p.status, 200, JSON.stringify(p.data));
+  const s = await run('incremental');
+  // the replica copy is its own job, queued once the backup finished
+  let snap;
+  for (let i = 0; i < 80; i++) { snap = (await api('GET', `/api/v1/snapshots/${s.id}`)).data; if (snap.copies.length === 2 && snap.copies.every((c) => c.status === 'uploaded')) break; await sleep(250); }
+  assert.deepEqual(snap.copies.map((c) => c.status), ['uploaded', 'uploaded']);
+  assert.ok(fs.existsSync(path.join(vol2Dir, snap.copies.find((c) => c.volume_id === v2.data.id).path)));
+
+  // copy an older incremental: its whole chain comes along
+  const c = await api('POST', '/api/v1/snapshots-copy', { ids: [ids.inc2], volume_id: v2.data.id });
+  assert.equal(c.status, 202);
+  assert.equal((await waitJob(c.data.id)).status, 'completed');
+  for (const id of [ids.full, ids.inc1, ids.inc2]) assert.equal((await api('GET', `/api/v1/snapshots/${id}`)).data.copies.length, 2);
+
+  // lose the primary copy of inc2: verification marks it missing and the repair job rewrites it from the replica
+  const inc2 = (await api('GET', `/api/v1/snapshots/${ids.inc2}`)).data;
+  const primary = path.join(volDir, inc2.copies.find((x) => x.volume_id === volumeId).path);
+  fs.rmSync(primary);
+  await waitJob((await api('POST', '/api/v1/verify-files')).data.id);
+  let healed = false;
+  for (let i = 0; i < 80 && !healed; i++) { healed = fs.existsSync(primary); if (!healed) await sleep(250); }
+  assert.ok(healed, 'missing copy was repaired');
+  const target = path.join(root, 'from-repaired.db');
+  assert.equal((await restoreJob(ids.inc2, { target_server_id: serverId, target_database: target })).status, 'completed');
+  assert.equal(count(target), 21000);
+  await api('PATCH', `/api/v1/backup-plans/${planId}`, { replica_volume_ids: [] });
+});
+
+test('point-in-time restore falls back to the closest earlier restore point', async () => {
+  const info = await api('GET', `/api/v1/pitr?server_id=${serverId}&database=${encodeURIComponent(dbFile)}`);
+  assert.equal(info.data.engine, false);
+  assert.ok(info.data.restore_points.length >= 3);
+  const inc1 = (await api('GET', `/api/v1/snapshots/${ids.inc1}`)).data;
+  const inc2 = (await api('GET', `/api/v1/snapshots/${ids.inc2}`)).data;
+  const t = new Date((Date.parse(inc1.created_at) + Date.parse(inc2.created_at)) / 2).toISOString();
+  const prev = await api('GET', `/api/v1/pitr/resolve?server_id=${serverId}&database=${encodeURIComponent(dbFile)}&time=${t}`);
+  assert.equal(prev.data.mode, 'point'); assert.equal(prev.data.snapshot.id, ids.inc1);
+  const target = path.join(root, 'pitr.db');
+  const r = await api('POST', '/api/v1/pitr/restore', { server_id: serverId, database: dbFile, time: t, target_server_id: serverId, target_database: target });
+  assert.equal(r.status, 202, JSON.stringify(r.data));
+  const job = await waitJob(r.data.id);
+  assert.equal(job.status, 'completed', job.error);
+  assert.equal(count(target), 20500);
+  const early = await api('POST', '/api/v1/pitr/restore', { server_id: serverId, database: dbFile, time: '2001-01-01T00:00:00Z', target_server_id: serverId, target_database: target });
+  assert.equal(early.status, 422);
+});
+
+test('compression level is validated and used', async () => {
+  const bad = await api('PATCH', `/api/v1/backup-plans/${planId}`, { options: { compression_level: 40 } });
+  assert.equal(bad.status, 422);
+  const ok = await api('PATCH', `/api/v1/backup-plans/${planId}`, { options: { compression_level: 19 } });
+  assert.equal(ok.status, 200, JSON.stringify(ok.data));
+  assert.equal((await run('snapshot')).status, 'completed');
+});
+
+test('storage forecast and Prometheus metrics', async () => {
+  const f = await api('GET', '/api/v1/storage-forecast');
+  assert.equal(f.status, 200);
+  assert.ok(f.data.series.length >= 1);
+  assert.ok(f.data.volumes.some((v) => v.name === 'Local' && v.used > 0));
+  assert.equal((await fetch(BASE + '/metrics')).status, 401);
+  const t = await api('POST', '/api/v1/tokens', { name: 'prometheus' });
+  const m = await fetch(BASE + '/metrics', { headers: { authorization: 'Bearer ' + t.data.token } });
+  assert.equal(m.status, 200);
+  const text = await m.text();
+  assert.match(text, /^# TYPE vaultbase_backup_last_success_timestamp_seconds gauge$/m);
+  assert.match(text, /vaultbase_backup_last_status\{org="Acme",plan="Nightly",server="App SQLite",database="[^"]+",type="full"\} 1/);
+  assert.match(text, /vaultbase_drill_last_passed\{org="Acme",drill="Nightly proof"\} 1/);
+  assert.match(text, /vaultbase_volume_used_bytes\{org="Acme",volume="Offsite",type="local"\} \d+/);
+  const g = await fetch(BASE + '/metrics', { headers: { authorization: 'Bearer test-metrics-token' } });
+  assert.equal(g.status, 200, 'METRICS_TOKEN works too');
 });

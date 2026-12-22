@@ -11,6 +11,8 @@ import { resourcesRoutes } from './api/resources.js';
 import { backupRoutes } from './api/backups.js';
 import { agentRoutes } from './api/agent.js';
 import { mcpRoutes } from './api/mcp.js';
+import { recoveryRoutes } from './api/recovery.js';
+import { metricsScope, renderMetrics } from './api/metrics.js';
 import { startQueue, stopQueue } from './jobs/queue.js';
 import { reloadSchedules, stopSchedules } from './jobs/scheduler.js';
 
@@ -33,6 +35,11 @@ export function createApp() {
   if (config.debug) app.get('/health/debug', (req, res) => res.json({ ip: req.ip, ips: req.ips, protocol: req.protocol, headers: req.headers, trust_proxy: app.get('trust proxy') }));
 
   app.use('/agent/v1', agentRoutes());
+  app.get('/metrics', (req, res) => {
+    const orgs = metricsScope(req.headers.authorization);
+    if (!orgs) return res.status(401).type('text').send('Unauthorized: send "Authorization: Bearer <METRICS_TOKEN or API token>"\n');
+    res.type('text/plain; version=0.0.4').send(renderMetrics(orgs));
+  });
 
   app.use(authenticate);
   app.use('/api/auth', publicAuthRoutes());
@@ -41,14 +48,14 @@ export function createApp() {
 
   const docs = [];
   app.use('/api/v1', requireAuth);
-  for (const r of [...accountRoutes(docs), ...resourcesRoutes(docs), ...backupRoutes(docs)]) app.use(r.vbPrefix, r);
+  for (const r of [...accountRoutes(docs), ...resourcesRoutes(docs), ...backupRoutes(docs), ...recoveryRoutes(docs)]) app.use(r.vbPrefix, r);
   app.use('/mcp', requireAuth, mcpRoutes());
 
   app.get('/api/openapi.json', (req, res) => res.json(openapi(docs)));
   app.get('/docs/api', (req, res) => res.type('html').send(apiDocsPage()));
 
   const pub = path.join(__dirname, '..', 'public');
-  app.use(express.static(pub, { index: false, maxAge: '1h' }));
+  app.use(express.static(pub, { index: false, maxAge: 0 /* revalidate by ETag: an upgrade never runs a stale UI */ }));
   const indexHtml = fs.readFileSync(path.join(pub, 'index.html'), 'utf8').replace('<!--ANALYTICS-->', config.analyticsSnippet || '');
   app.get('/', (req, res) => res.type('html').send(indexHtml));
 

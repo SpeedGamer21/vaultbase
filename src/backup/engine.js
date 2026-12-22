@@ -9,6 +9,8 @@ import { runShell } from '../proc.js';
 import {
   writeArtifact, decodeArtifact, reconstruct, compressionExt, writeManifestFile, readManifestFile,
 } from './artifact.js';
+import { compare } from './filters.js';
+import { readOnlySql, parseList } from '../drivers/common.js';
 
 const sleep = (ms, signal) => new Promise((r, j) => {
   const t = setTimeout(r, ms);
@@ -19,7 +21,7 @@ async function uploadWithRetry(volume, file, key, ctx) {
   const delays = config.backup.uploadRetryDelays;
   for (let attempt = 0; ; attempt++) {
     const st = storageFor(volume);
-    try { await st.put(file, key); return; }
+    try { return (await st.put(file, key)) || {}; }
     catch (e) {
       if (attempt >= delays.length || ctx.signal?.aborted) throw e;
       ctx.log('warn', `Upload to "${volume.name}" failed (${e.message}); retrying in ${delays[attempt]}s`);
@@ -92,7 +94,7 @@ export async function executeBackup(p, { log, signal, progress } = {}) {
     let meta = {};
     ctx.log('info', `Starting ${type} backup of ${p.database} (${method})`);
     const res = await withConnection(p.server, p.ssh, ctx, (conn) => writeArtifact({
-      outFile: tmpOut, compression: p.compression, encrypt: p.encrypted, encryptionKey: p.encryption_key || config.backup.encryptionKey,
+      outFile: tmpOut, compression: p.compression, compressionLevel: p.compression_level, encrypt: p.encrypted, encryptionKey: p.encryption_key || config.backup.encryptionKey,
       mode, reference,
       onProgress: (bytes) => progress?.({ bytes }),
       produce: async (out) => {
@@ -119,9 +121,10 @@ export async function executeBackup(p, { log, signal, progress } = {}) {
       if (signal?.aborted) throw new Error('Cancelled');
       try {
         ctx.log('info', `Uploading to volume "${v.name}" (${v.type})`);
-        await uploadWithRetry(v, tmpOut, filename, ctx);
+        const up = await uploadWithRetry(v, tmpOut, filename, ctx);
         if (sidecar) await uploadWithRetry(v, sidecar, filename + '.vbm', ctx);
-        copies.push({ volume_id: v.id, path: filename, status: 'uploaded' });
+        copies.push({ volume_id: v.id, path: filename, status: 'uploaded', immutable_until: up.immutable_until || null });
+        if (up.immutable_until) ctx.log('info', `Copy on "${v.name}" is immutable until ${up.immutable_until}`);
       } catch (e) {
         if (e.message === 'Cancelled') throw e;
         ctx.log('error', `Upload to "${v.name}" failed: ${e.message}`);
@@ -169,30 +172,147 @@ export async function materialize(chain, ctx) {
   return { kind: 'logical', items, rawFile: target.file };
 }
 
+/** Restore a chain into the target, then apply masking. Runs inside an open connection. */
+async function restoreInto(p, driver, conn, ctx) {
+  const m = await materialize(p.chain, ctx);
+  const opts = { ...(p.options || {}), source_database: p.source_database };
+  const target = p.chain[p.chain.length - 1];
+  const selective = parseList(opts.tables).length > 0;
+  if (opts.stop_at && !(m.kind === 'native' && driver.native?.pitr)) {
+    ctx.log('warn', 'This restore point has no engine log to stop inside: restoring the whole restore point');
+    delete opts.stop_at;
+  }
+  ctx.log('info', `Restoring into ${p.server.name} / ${p.target_database}`);
+  if (selective) {
+    if (!driver.restoreSelected) throw new Error(`Table-level restore is not available for ${p.server.type}`);
+    if (m.kind === 'native' && m.items.length > 1) throw new Error('Table-level restore cannot replay engine logs: pick a full or delta restore point, or restore the whole chain into a new database');
+    await driver.restoreSelected(conn, p.target_database, m.kind === 'native' ? m.items[0].file : m.rawFile, ctx, { ...opts, drop: false }, target.meta || {});
+  } else if (m.kind === 'snapshot') await driver.restoreSnapshot(conn, p.target_database, m.rawFile, ctx, opts, target.meta || {});
+  else if (m.kind === 'native') {
+    if (driver.native.requiresSameName && m.items.length > 1 && p.source_database !== p.target_database) {
+      throw new Error(`Native ${p.server.type} chains replay logs that reference the original database name: restore into "${p.source_database}" (or use the delta strategy for renames).`);
+    }
+    await driver.native.restoreChain(conn, p.target_database, m.items, ctx, opts);
+  } else await driver.restore(conn, p.target_database, m.rawFile, ctx, opts, target.meta || {});
+  if (opts.mask?.length) {
+    if (!driver.mask) throw new Error(`Masking is not available for ${p.server.type}`);
+    ctx.log('info', `Applying ${opts.mask.length} masking rule(s)`);
+    await driver.mask(conn, p.target_database, opts.mask, ctx);
+  }
+  return target;
+}
+
 export async function executeRestore(p, { log, signal } = {}) {
   const ctx = makeCtx({ log, signal });
   const started = Date.now();
   const driver = driverFor(p.server.type);
   try {
-    const m = await materialize(p.chain, ctx);
-    const opts = { ...(p.options || {}), source_database: p.source_database };
-    const target = p.chain[p.chain.length - 1];
-    await withConnection(p.server, p.ssh, ctx, async (conn) => {
-      ctx.log('info', `Restoring into ${p.server.name} / ${p.target_database}`);
-      if (m.kind === 'snapshot') await driver.restoreSnapshot(conn, p.target_database, m.rawFile, ctx, opts, target.meta || {});
-      else if (m.kind === 'native') {
-        if (driver.native.requiresSameName && m.items.length > 1 && p.source_database !== p.target_database) {
-          throw new Error(`Native ${p.server.type} chains replay logs that reference the original database name: restore into "${p.source_database}" (or use the delta strategy for renames).`);
-        }
-        await driver.native.restoreChain(conn, p.target_database, m.items, ctx, opts);
-      } else await driver.restore(conn, p.target_database, m.rawFile, ctx, opts, target.meta || {});
-    });
+    const target = await withConnection(p.server, p.ssh, ctx, (conn) => restoreInto(p, driver, conn, ctx));
     ctx.log('info', 'Restore completed');
     await hook(p.hooks?.post_restore, {
       RESTORE_SERVER_NAME: p.server.name, RESTORE_DATABASE_NAME: p.target_database, RESTORE_SOURCE_DATABASE: p.source_database,
       RESTORE_BACKUP_TYPE: target.backup_type, BACKUP_FILENAME: target.filename,
     }, ctx, 'post-restore');
     return { duration_ms: Date.now() - started };
+  } finally { ctx.cleanup(); }
+}
+
+/** Evaluate drill checks against a freshly restored database. */
+export async function runChecks(driver, conn, db, checks, ctx, { pointAgeHours } = {}) {
+  const results = [];
+  const add = (name, ok, detail) => { results.push({ name, ok, detail }); ctx.log(ok ? 'info' : 'error', `${ok ? '✓' : '✗'} ${name}: ${detail}`); };
+  for (const c of checks || []) {
+    try {
+      if (c.kind === 'max_age_hours') {
+        const max = Number(c.value);
+        add(`Restore point at most ${max} h old`, pointAgeHours <= max, `${pointAgeHours.toFixed(1)} h old`);
+      } else if (c.kind === 'min_tables') {
+        if (!driver.listTables) throw new Error('This engine cannot list tables');
+        const n = (await driver.listTables(conn, db, ctx)).length;
+        add(`At least ${c.value} table(s)`, n >= Number(c.value), `${n} found`);
+      } else if (c.kind === 'query') {
+        if (!driver.query) throw new Error('This engine has no query support');
+        if (['mysql', 'mariadb', 'postgres', 'sqlite', 'mssql'].includes(conn.type) && !readOnlySql(c.sql)) throw new Error('Checks must be read-only (SELECT …)');
+        const r = await driver.query(conn, db, c.sql, ctx);
+        const actual = r.rows?.[0]?.[0] ?? null;
+        add(c.name || c.sql, compare(actual, c.op || 'nonempty', c.value), `got ${actual === null ? 'NULL' : JSON.stringify(actual)}${c.op && c.op !== 'nonempty' ? `, expected ${c.op} ${c.value}` : ''}`);
+      } else throw new Error('Unknown check ' + c.kind);
+    } catch (e) { add(c.name || c.sql || c.kind, false, e.message); }
+  }
+  return results;
+}
+
+/**
+ * Restore drill: restore into a scratch target, run checks, drop the scratch copy.
+ * Returns a report; check failures do not throw (the caller marks the drill failed).
+ */
+export async function executeDrill(p, { log, signal } = {}) {
+  const ctx = makeCtx({ log, signal });
+  const started = Date.now();
+  const driver = driverFor(p.server.type);
+  const report = { passed: false, checks: [], tables: [], restore_point: p.point, duration_ms: 0 };
+  try {
+    await withConnection(p.server, p.ssh, ctx, async (conn) => {
+      let restored = false;
+      try {
+        await restoreInto(p, driver, conn, ctx);
+        restored = true;
+        report.checks.push({ name: 'Restore completed', ok: true, detail: `${p.chain.length} artifact(s), checksums verified` });
+        if (driver.rowCounts) {
+          try { report.tables = await driver.rowCounts(conn, p.target_database, ctx); } catch (e) { ctx.log('warn', 'Row counts unavailable: ' + e.message); }
+          if (report.tables.length) ctx.log('info', `Restored ${report.tables.length} table(s), ${report.tables.reduce((a, t) => a + (t.rows || 0), 0)} rows`);
+        }
+        const ageH = (Date.now() - Date.parse(p.point.created_at)) / 3600000;
+        report.checks.push(...(await runChecks(driver, conn, p.target_database, p.checks, ctx, { pointAgeHours: ageH })));
+      } catch (e) {
+        report.checks.push({ name: restored ? 'Checks' : 'Restore completed', ok: false, detail: e.message });
+        ctx.log('error', e.message);
+      } finally {
+        if (p.drop_after !== false && driver.dropDatabase) {
+          try { ctx.log('info', `Dropping drill target ${p.target_database}`); await driver.dropDatabase(conn, p.target_database, ctx); }
+          catch (e) { ctx.log('warn', 'Could not drop the drill target: ' + e.message); }
+        }
+      }
+    });
+    report.passed = report.checks.length > 0 && report.checks.every((c) => c.ok);
+    report.duration_ms = Date.now() - started;
+    ctx.log(report.passed ? 'info' : 'error', `Drill ${report.passed ? 'passed' : 'FAILED'}: ${report.checks.filter((c) => c.ok).length}/${report.checks.length} checks passed`);
+    return report;
+  } finally { ctx.cleanup(); }
+}
+
+/** Copy existing artifacts to more volumes (replicas, repairs). Server-side: needs every volume's credentials. */
+export async function executeReplicate(items, { log, signal } = {}) {
+  const ctx = makeCtx({ log, signal });
+  const results = [];
+  try {
+    for (const it of items) {
+      if (signal?.aborted) throw new Error('Cancelled');
+      const local = ctx.tmp('replica'); const side = ctx.tmp('replica.vbm');
+      try {
+        await fetchCopy(it.snapshot, local, ctx);
+        let hasSide = false;
+        if (it.snapshot.meta?.has_manifest) { try { await fetchCopy(it.snapshot, side, ctx, '.vbm'); hasSide = true; } catch (e) { ctx.log('warn', 'Manifest sidecar unavailable: ' + e.message); } }
+        const path_ = it.snapshot.filename;
+        for (const v of it.volumes) {
+          try {
+            ctx.log('info', `Copying ${path_} to "${v.name}"`);
+            const up = await uploadWithRetry(v, local, path_, ctx);
+            if (hasSide) await uploadWithRetry(v, side, path_ + '.vbm', ctx);
+            results.push({ snapshot_id: it.snapshot.id, volume_id: v.id, path: path_, status: 'uploaded', immutable_until: up.immutable_until || null });
+          } catch (e) {
+            if (e.message === 'Cancelled') throw e;
+            ctx.log('error', `Copy to "${v.name}" failed: ${e.message}`);
+            results.push({ snapshot_id: it.snapshot.id, volume_id: v.id, path: path_, status: 'failed', error: e.message });
+          }
+        }
+      } catch (e) {
+        if (e.message === 'Cancelled') throw e;
+        ctx.log('error', `${it.snapshot.filename}: ${e.message}`);
+        for (const v of it.volumes) results.push({ snapshot_id: it.snapshot.id, volume_id: v.id, path: it.snapshot.filename, status: 'failed', error: e.message });
+      } finally { fs.rmSync(local, { force: true }); fs.rmSync(side, { force: true }); }
+    }
+    return results;
   } finally { ctx.cleanup(); }
 }
 

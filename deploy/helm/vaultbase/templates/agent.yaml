@@ -1,0 +1,52 @@
+{{- if .Values.agent.enabled }}
+{{- if not .Values.agent.existingSecret }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "vaultbase.fullname" . }}-agent
+  labels: {{- include "vaultbase.labels" . | nindent 4 }}
+type: Opaque
+data:
+  VAULTBASE_AGENT_TOKEN: {{ required "agent.token (or agent.existingSecret) is required" .Values.agent.token | b64enc | quote }}
+---
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "vaultbase.fullname" . }}-agent
+  labels:
+    {{- include "vaultbase.labels" . | nindent 4 }}
+    app.kubernetes.io/component: agent
+spec:
+  replicas: {{ .Values.agent.replicas }}
+  selector:
+    matchLabels:
+      {{- include "vaultbase.selector" . | nindent 6 }}
+      app.kubernetes.io/component: agent
+  template:
+    metadata:
+      labels:
+        {{- include "vaultbase.selector" . | nindent 8 }}
+        app.kubernetes.io/component: agent
+    spec:
+      serviceAccountName: {{ include "vaultbase.serviceAccountName" . }}
+      securityContext: {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: agent
+          image: {{ include "vaultbase.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: [agent]
+          securityContext: {{- toYaml .Values.securityContext | nindent 12 }}
+          env:
+            - name: VAULTBASE_URL
+              value: {{ .Values.agent.serverUrl | default .Values.appUrl | quote }}
+            - name: VAULTBASE_AGENT_TOKEN
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.agent.existingSecret | default (printf "%s-agent" (include "vaultbase.fullname" .)) }}, key: VAULTBASE_AGENT_TOKEN }
+          resources: {{- toYaml .Values.agent.resources | nindent 12 }}
+          volumeMounts:
+            - { name: tmp, mountPath: /data }
+      volumes:
+        - name: tmp
+          emptyDir: {}
+{{- end }}

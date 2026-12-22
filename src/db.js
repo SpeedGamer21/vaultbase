@@ -82,6 +82,17 @@ const MIGRATIONS = [
   CREATE TABLE settings (org_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT, PRIMARY KEY(org_id, key));
   CREATE TABLE audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, org_id TEXT, user_id TEXT, action TEXT, target TEXT, details TEXT, ip TEXT, created_at TEXT);
   `,
+  `
+  ALTER TABLE snapshot_copies ADD COLUMN immutable_until TEXT;
+  ALTER TABLE plans ADD COLUMN replica_volume_ids TEXT;
+  CREATE TABLE drills (
+    id TEXT PRIMARY KEY, org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE, name TEXT NOT NULL,
+    source_server_id TEXT REFERENCES servers(id) ON DELETE CASCADE, source_database TEXT,
+    target_server_id TEXT REFERENCES servers(id) ON DELETE CASCADE, target_database TEXT, cron TEXT,
+    checks TEXT, options TEXT, enabled INTEGER NOT NULL DEFAULT 1, last_run_at TEXT, last_status TEXT, last_result TEXT,
+    last_job_id TEXT, created_at TEXT);
+  CREATE TABLE usage_samples (org_id TEXT NOT NULL, volume_id TEXT NOT NULL, day TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY(org_id, volume_id, day));
+  `,
 ];
 
 function migrate() {
@@ -102,10 +113,11 @@ const META = {
   ssh_configs: { enc: ['secret'] },
   volumes: { json: ['config'], enc: ['secret'] },
   servers: { json: ['options'], enc: ['secret'] },
-  plans: { json: ['databases', 'volume_ids', 'schedules', 'retention', 'options'] },
+  plans: { json: ['databases', 'volume_ids', 'replica_volume_ids', 'schedules', 'retention', 'options'] },
   snapshots: { json: ['meta'] },
   jobs: { json: ['payload', 'result'] },
   scheduled_restores: { json: ['options'] },
+  drills: { json: ['checks', 'options', 'last_result'] },
   notification_channels: { json: ['config', 'events'], enc: ['secret'] },
 };
 const BOOL = new Set(['is_super_admin', 'totp_enabled', 'pending_2fa', 'compression', 'encrypted', 'locked', 'file_missing', 'enabled', 'cancel_requested', 'is_system']);

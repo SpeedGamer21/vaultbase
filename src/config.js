@@ -66,6 +66,7 @@ export const config = {
   sessionTtlHours: int('SESSION_TTL_HOURS', 24 * 7),
   analyticsSnippet: env('ANALYTICS_SNIPPET', ''),
   tlsVerify: bool('TLS_VERIFY', true),
+  metricsToken: env('METRICS_TOKEN', ''),
   backup: {
     encryptionKey: env('BACKUP_ENCRYPTION_KEY', appKey),
     verifyFiles: bool('BACKUP_VERIFY_FILES', true),

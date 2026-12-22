@@ -1,5 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { rateOf, uploadStream } from './throttle.js';
 
 export default function local(cfg) {
   const root = path.resolve(cfg.path || '.');
@@ -12,7 +14,8 @@ export default function local(cfg) {
     async put(file, key) {
       const dest = resolve(key);
       fs.mkdirSync(path.dirname(dest), { recursive: true });
-      await fs.promises.copyFile(file, dest + '.part');
+      if (rateOf(cfg)) await pipeline(uploadStream(file, cfg), fs.createWriteStream(dest + '.part'));
+      else await fs.promises.copyFile(file, dest + '.part');
       await fs.promises.rename(dest + '.part', dest);
     },
     async get(key, file) { fs.mkdirSync(path.dirname(file), { recursive: true }); await fs.promises.copyFile(resolve(key), file); },

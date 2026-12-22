@@ -1,0 +1,61 @@
+name: Integration
+
+# Real engines in Docker, driven through the HTTP API exactly as in production.
+on:
+  push:
+    branches: [main, 'feature/**']
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * 1'
+
+jobs:
+  engines:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: MySQL + MariaDB, engines: 'mysql,mariadb' }
+          - { name: PostgreSQL + S3 Object Lock, engines: 'postgres', minio: true }
+          - { name: MongoDB, engines: 'mongodb' }
+          - { name: SQL Server, engines: 'mssql', sqlpackage: true }
+          - { name: Firebird, engines: 'firebird' }
+          - { name: Redis + Valkey, engines: 'redis,valkey' }
+    env:
+      VB_IT: '1'
+      VB_IT_ENGINES: ${{ matrix.engines }}
+      VB_IT_PGCHECK: '1'
+      VB_WRAP: /tmp/vb-wrap
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Start engines
+        run: bash ci/engines.sh up $(echo "$VB_IT_ENGINES" | tr ',' ' ')
+      - name: Start MinIO
+        if: matrix.minio
+        run: |
+          docker run -d --name vb-minio --network host -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin minio/minio server /data --address :9000
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:9000/minio/health/live && break; sleep 1; done
+          echo "VB_IT_S3_ENDPOINT=http://127.0.0.1:9000" >> "$GITHUB_ENV"
+      - name: Install sqlpackage
+        if: matrix.sqlpackage
+        run: |
+          dotnet tool install -g microsoft.sqlpackage
+          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+          echo "VB_IT_SQLPACKAGE=1" >> "$GITHUB_ENV"
+      - name: Integration tests
+        run: |
+          export PATH="$VB_WRAP:$PATH" PG_BIN_DIRS="$VB_WRAP"
+          node --disable-warning=ExperimentalWarning --test --test-concurrency=1 test/integration/engines.test.js
+      - name: Engine logs
+        if: failure()
+        run: for c in $(docker ps -a --format '{{.Names}}' | grep '^vb-'); do echo "::group::$c"; docker logs --tail 200 "$c" 2>&1; echo "::endgroup::"; done
+      - if: always()
+        run: bash ci/engines.sh down

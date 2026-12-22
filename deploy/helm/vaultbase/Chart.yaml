@@ -1,0 +1,9 @@
+apiVersion: v2
+name: vaultbase
+description: Backups (full, incremental, differential, snapshot) and restores for MySQL, MariaDB, PostgreSQL, SQL Server, MongoDB, SQLite, Firebird and Redis/Valkey
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/SpeedGamer21/vaultbase
+sources: [https://github.com/SpeedGamer21/vaultbase]
+keywords: [backup, restore, mysql, postgresql, mongodb, sqlserver, redis]

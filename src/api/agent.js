@@ -4,6 +4,7 @@ import { repo, q, now } from '../db.js';
 import { sha256 } from '../crypto.js';
 import {
   buildBackupPayload, buildRestorePayload, finalizeBackup, finalizeRestore, failJob, jobLog, events,
+  buildDrillPayload, finalizeDrill, jobBlocked,
 } from '../jobs/service.js';
 
 const majorMinor = (v) => String(v || '').split('.').slice(0, 2).join('.');
@@ -42,13 +43,19 @@ export function agentRoutes() {
   r.post('/claim', (req, res) => {
     for (let i = 0; i < 5; i++) {
       const busy = q.all("SELECT DISTINCT lock_key FROM jobs WHERE status = 'running' AND lock_key IS NOT NULL").map((x) => x.lock_key);
-      const job = repo.query('jobs', `SELECT * FROM jobs WHERE status = 'queued' AND agent_id = ? ${busy.length ? `AND lock_key NOT IN (${busy.map(() => '?').join(',')})` : ''} ORDER BY created_at ASC LIMIT 1`, req.agent.id, ...busy)[0];
+      const candidates = repo.query('jobs', `SELECT * FROM jobs WHERE status = 'queued' AND agent_id = ? ${busy.length ? `AND lock_key NOT IN (${busy.map(() => '?').join(',')})` : ''} ORDER BY created_at ASC LIMIT 25`, req.agent.id, ...busy);
+      let job = null;
+      for (const c of candidates) {
+        const b = jobBlocked(c);
+        if (b === 'fail') { failJob(c, new Error('The backup this job waits for did not complete')); continue; }
+        if (!b) { job = c; break; }
+      }
       if (!job) return res.json({ job: null });
       const claimed = q.run("UPDATE jobs SET status = 'running', started_at = ?, heartbeat_at = ?, attempts = attempts + 1 WHERE id = ? AND status = 'queued'", now(), now(), job.id).changes;
       if (!claimed) continue;
       try {
-        const payload = job.kind === 'backup' ? buildBackupPayload(job, true) : job.kind === 'restore' ? buildRestorePayload(job, true) : null;
-        if (!payload) throw new Error('Agents only run backups and restores');
+        const payload = job.kind === 'backup' ? buildBackupPayload(job, true) : job.kind === 'restore' ? buildRestorePayload(job, true) : job.kind === 'drill' ? buildDrillPayload(job, true) : null;
+        if (!payload) throw new Error('Agents only run backups, restores and drills');
         jobLog(job.id, 'info', `Claimed by agent "${req.agent.name}"`);
         events.emit('job', { id: job.id, status: 'running' });
         return res.json({ job: { id: job.id, kind: job.kind, timeout_minutes: job.kind === 'backup' ? repo.get('plans', job.payload.plan_id)?.timeout_minutes : null }, payload });
@@ -66,6 +73,7 @@ export function agentRoutes() {
     const job = ownedJob(req);
     if (job.status !== 'running') return res.status(409).json({ error: 'Job is not running' });
     if (job.kind === 'backup') await finalizeBackup(job, req.body.result);
+    else if (job.kind === 'drill') finalizeDrill(job, req.body.result || { passed: false, checks: [] });
     else finalizeRestore(job, req.body.result || {});
     res.json({ ok: true });
   });

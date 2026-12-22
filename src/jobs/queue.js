@@ -1,9 +1,10 @@
 import { config } from '../config.js';
 import { repo, q, now } from '../db.js';
-import { executeBackup, executeRestore } from '../backup/engine.js';
+import { executeBackup, executeRestore, executeDrill, executeReplicate } from '../backup/engine.js';
 import {
   jobLog, buildBackupPayload, buildRestorePayload, finalizeBackup, finalizeRestore, failJob,
-  deleteSnapshots, verifyFiles, applyRetention, events,
+  deleteSnapshots, verifyFiles, applyRetention, events, buildDrillPayload, finalizeDrill,
+  buildReplicateItems, finalizeReplicate, jobBlocked,
 } from './service.js';
 
 const running = new Map(); // jobId → AbortController
@@ -40,6 +41,15 @@ async function runJob(job) {
       const payload = buildRestorePayload(job);
       const result = await executeRestore(payload, { log, signal: ac.signal });
       finalizeRestore(repo.get('jobs', job.id), result);
+    } else if (job.kind === 'drill') {
+      const payload = buildDrillPayload(job);
+      const report = await executeDrill(payload, { log, signal: ac.signal });
+      finalizeDrill(repo.get('jobs', job.id), report);
+    } else if (job.kind === 'replicate') {
+      const items = buildReplicateItems(job);
+      if (!items.length) log('info', 'Every copy already exists');
+      const results = await executeReplicate(items, { log, signal: ac.signal });
+      finalizeReplicate(repo.get('jobs', job.id), results);
     } else if (job.kind === 'delete_snapshots') {
       const n = await deleteSnapshots(job.payload.ids || [], { log });
       log('info', `Deleted ${n} backup(s)`);
@@ -73,8 +83,14 @@ export function tick() {
   try {
     while (running.size < config.workerConcurrency) {
       const busy = q.all("SELECT DISTINCT lock_key FROM jobs WHERE status = 'running' AND lock_key IS NOT NULL").map((r) => r.lock_key);
-      const job = repo.query('jobs', `SELECT * FROM jobs WHERE status = 'queued' AND agent_id IS NULL AND (run_after IS NULL OR run_after <= ?)
-        ${busy.length ? `AND (lock_key IS NULL OR lock_key NOT IN (${busy.map(() => '?').join(',')}))` : ''} ORDER BY created_at ASC LIMIT 1`, now(), ...busy)[0];
+      const candidates = repo.query('jobs', `SELECT * FROM jobs WHERE status = 'queued' AND agent_id IS NULL AND (run_after IS NULL OR run_after <= ?)
+        ${busy.length ? `AND (lock_key IS NULL OR lock_key NOT IN (${busy.map(() => '?').join(',')}))` : ''} ORDER BY created_at ASC LIMIT 25`, now(), ...busy);
+      let job = null;
+      for (const c of candidates) {
+        const b = jobBlocked(c);
+        if (b === 'fail') { failJob(c, new Error('The backup this job waits for did not complete')); continue; }
+        if (!b) { job = c; break; }
+      }
       if (!job) break;
       runJob(job);
     }

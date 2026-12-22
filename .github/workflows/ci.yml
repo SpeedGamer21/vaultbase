@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'feature/**']
   pull_request:
 
 jobs:
@@ -20,3 +20,11 @@ jobs:
       - run: npm ci
       - run: node --check public/app.js && node --check src/agent.js
       - run: npm test
+
+  helm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: azure/setup-helm@v4
+      - run: helm lint deploy/helm/vaultbase
+      - run: helm template vb deploy/helm/vaultbase --set agent.enabled=true --set agent.token=x --set ingress.enabled=true --set ingress.host=vb.example.com > /dev/null

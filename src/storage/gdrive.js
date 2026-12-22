@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { Readable } from 'node:stream';
 import { streamToFile } from './index.js';
+import { pace } from './throttle.js';
 
 // Google Drive (My Drive) via REST. Keys are flattened into file names inside the folder.
 export default function gdrive(cfg) {
@@ -42,9 +43,11 @@ export default function gdrive(cfg) {
       const loc = init.headers.get('location');
       const CH = 32 * 1024 * 1024;
       const fd = fs.openSync(file, 'r');
+      const started = Date.now();
       try {
         for (let off = 0; off < size || size === 0; off += CH) {
           const len = Math.min(CH, size - off);
+          await pace(cfg, off, started);
           const buf = Buffer.alloc(len); fs.readSync(fd, buf, 0, len, off);
           const r = await fetch(loc, { method: 'PUT', headers: { 'content-length': String(len), 'content-range': size ? `bytes ${off}-${off + len - 1}/${size}` : 'bytes */0' }, body: buf });
           if (![200, 201, 308].includes(r.status)) throw new Error(`Drive upload failed ${r.status}: ${(await r.text()).slice(0, 200)}`);

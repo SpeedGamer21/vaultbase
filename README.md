@@ -41,6 +41,8 @@ notifications, SSO, 2FA, roles, a REST API and an MCP server.
   - [7. Users, roles and SSO](#7-users-roles-and-sso)
   - [8. Remote agents](#8-remote-agents)
   - [9. API and MCP](#9-api-and-mcp)
+  - [10. Recovery tools](#10-recovery-tools)
+  - [11. Monitoring](#11-monitoring)
 - [Backup types explained](#backup-types-explained)
 - [Engine support matrix](#engine-support-matrix)
 - [Configuration reference](#configuration-reference)
@@ -62,6 +64,12 @@ notifications, SSO, 2FA, roles, a REST API and an MCP server.
 | ✅ **Integrity** | SHA-256 per artifact, daily file verification, byte-exact reconstruction check on every restore |
 | 🌐 **Reach anything** | SSH tunnels with in-app key generation, and outbound-only remote agents for private networks |
 | 🔔 **11 notification channels** | Email, Slack, Discord (webhook or bot), Telegram, Pushover, Gotify, PushPlus, ntfy, Teams, webhook |
+| ⏪ **Point-in-time recovery** | Pick a moment on a timeline: binlog, oplog and `BACKUP LOG` chains replay up to that second |
+| 🎯 **Table-level restore** | Bring back one table or collection in place, or next to the live one with a suffix |
+| 🧪 **Restore drills** | Scheduled restores into a scratch database with row-count, query and age checks, then cleanup |
+| 🛡️ **Ransomware resistance** | Replica volumes, self-healing copies and S3 Object Lock (WORM) that retention never touches |
+| 🎭 **Masked restores** | Hash, redact or fake emails and names while restoring production into staging |
+| 📈 **Observability** | Prometheus `/metrics`, storage growth forecast, per-volume upload speed limits |
 | 🤖 **Automation** | REST API with OpenAPI docs, an MCP server for AI assistants, hook scripts, scheduled restores |
 
 ## Screenshots
@@ -73,8 +81,10 @@ notifications, SSO, 2FA, roles, a REST API and an MCP server.
 | <img src="docs/screenshots/backups.png" alt="Backups list"> | <img src="docs/screenshots/restore.png" alt="Restore dialog"> |
 | **Live job log** | **Data browser** |
 | <img src="docs/screenshots/job-log.png" alt="Live job log"> | <img src="docs/screenshots/data-browser.png" alt="Data browser"> |
-| **Add a server** | **Dark mode** |
+| **Add a server** | **Dashboard with drills and storage forecast** |
 | <img src="docs/screenshots/add-server.png" alt="Add database server"> | <img src="docs/screenshots/dashboard-dark.png" alt="Dark mode dashboard"> |
+| **Point-in-time recovery** | **Restore drill with checks** |
+| <img src="docs/screenshots/point-in-time.png" alt="Point-in-time restore dialog"> | <img src="docs/screenshots/restore-drill.png" alt="Restore drill editor"> |
 
 ## Quick start
 
@@ -91,6 +101,19 @@ docker compose up -d --build
 ```
 
 Open **http://localhost:2226** and create the first account. It becomes the super admin.
+
+### Kubernetes (Helm)
+
+```bash
+helm install vaultbase ./deploy/helm/vaultbase \
+  --set appUrl=https://vaultbase.example.com \
+  --set ingress.enabled=true --set ingress.host=vaultbase.example.com
+```
+
+The chart runs a single replica with the `Recreate` strategy (one process owns the SQLite metadata database and the scheduler).
+It keeps the data PVC and the generated `APP_KEY` Secret on uninstall. Set `agent.enabled=true` and `agent.token` to run a remote agent,
+and `serviceMonitor.enabled=true` with `metricsToken` for the Prometheus Operator. All options are in [`values.yaml`](deploy/helm/vaultbase/values.yaml).
+The image is published to `ghcr.io/speedgamer21/vaultbase` from `main` and version tags.
 
 ### Node.js
 
@@ -189,6 +212,8 @@ Click **Restore** on any completed backup. Vaultbase resolves the chain automati
   - Transfer ownership to a PostgreSQL role.
   - Target data directory for physical images.
   - Whole-instance replay for MongoDB snapshots.
+  - **Only some tables** (or collections, or Redis key patterns): see [table-level restore](#table-level-restore).
+  - **Masking rules**: see [masked restores](#masked-restores).
 - Every artifact's checksum is verified, and delta reconstructions are checked against the original dump's SHA-256 before anything touches the target.
 
 **Scheduled restores** replay the latest restore point of a source database onto a target on a cron schedule.
@@ -246,7 +271,99 @@ curl -X POST https://vaultbase.example.com/api/v1/backup-plans/<plan-id>/run \
 ```
 
 **MCP**: point an MCP client (Claude Code, Cursor, VS Code…) at `POST https://<host>/mcp` with the same Bearer token.
-Tools: `list_servers`, `list_plans`, `list_backups`, `run_backup`, `restore_backup`, `get_job`, `list_jobs`.
+Tools: `list_servers`, `list_plans`, `list_backups`, `run_backup`, `restore_backup`, `restore_point_in_time`, `recovery_window`,
+`list_drills`, `run_drill`, `storage_forecast`, `get_job`, `list_jobs`.
+
+### 10. Recovery tools
+
+#### Point-in-time recovery
+
+Open a server and click **Restore to a point in time**, or **Point in time…** on a backup. The timeline shows two things:
+
+- **Green ranges**: covered by a native log chain (MySQL/MariaDB binlog, MongoDB oplog, SQL Server log backups). Any second inside them can be restored.
+- **Dots**: every other restore point. A time outside a green range restores the closest earlier backup, and the dialog tells you which one.
+
+Tick **Capture latest changes first** to take an incremental right before restoring, so "five minutes ago" works even between scheduled backups.
+For PostgreSQL, the native chain rebuilds a data directory: see [Limitations](#limitations).
+
+#### Table-level restore
+
+In the restore dialog, pick tables from the list (or type them, one per line).
+
+- **Replace in place**: the selected tables are dropped and restored. Every other table is left alone.
+- **Restore next to the live tables**: add a suffix such as `_restored`. Tables, indexes and sequences are renamed, so you can compare and copy rows back by hand.
+
+| Engine | Selection | Rename |
+|---|---|---|
+| MySQL / MariaDB | tables from the dump | ✅ |
+| PostgreSQL | `pg_restore -L` TOC entries (tables, indexes, constraints, sequences) | ✅ |
+| SQLite | tables and their indexes and triggers | ✅ |
+| MongoDB | collections (`--nsInclude`) | ✅ |
+| Redis / Valkey | key patterns such as `session:*` (never flushes) | – |
+
+#### Masked restores
+
+Add masking rules to a restore, scheduled restore or drill: table, column and a method.
+
+| Method | Result |
+|---|---|
+| `email` | `user_<hash>@example.invalid`, stable for the same input |
+| `name` | `Person <hash>` |
+| `hash` | SHA-256 of the value (keeps uniqueness and joins) |
+| `redact` | `***` |
+| `null` | `NULL` |
+| `fixed` | a value you choose |
+
+Masking runs on the target right after the restore and before the post-restore hook. It is available for MySQL, MariaDB, PostgreSQL, SQL Server, SQLite and MongoDB.
+
+#### Restore drills
+
+A backup you have never restored is a guess. **Restore drills** prove it on a schedule:
+
+1. Pick a source database and a **scratch target** (it is overwritten, then dropped).
+2. Add checks:
+   - *At least N tables*.
+   - *Query*: a read-only SQL query (or a MongoDB `coll.countDocuments({...})`, or a Redis command such as `DBSIZE`) compared with `>=`, `=`, `contains` and more.
+   - *Newest backup at most N hours old*.
+3. Set a cron, or click **Run now**.
+
+Each run restores the latest backup, records the row count of every table, evaluates the checks and drops the scratch copy.
+A failed check fails the job, and the `drill_failed` notification fires. The dashboard shows drill health.
+
+#### Replica volumes and immutable copies
+
+- **Replica volumes** (plan form): after each backup, a separate `replicate` job copies it to more volumes, such as an offsite bucket.
+  Tick **Copy existing backups** to back-fill. On the backups list, **Copy selected to volume…** copies a selection together with its chain.
+- **Self-healing**: when file verification finds a missing copy and another copy survives, Vaultbase rewrites the missing one automatically.
+- **S3 Object Lock**: on an S3 volume, set *Object Lock* to `GOVERNANCE` or `COMPLIANCE` and a number of days.
+  The bucket must have Object Lock enabled; **Test** checks it. Locked copies show a 🔒 badge, and retention and manual deletes skip them until the lock expires.
+- **Bandwidth limit** (any remote volume, advanced): caps upload speed in Mbit/s so daytime backups don't saturate a link.
+- **Compression level** (plan form): gzip 1–9, zstd 1–19. Higher is smaller and slower.
+
+### 11. Monitoring
+
+`GET /metrics` serves Prometheus text format. Authenticate with `Authorization: Bearer <METRICS_TOKEN>` (all organizations) or an API token (its organization).
+
+```yaml
+scrape_configs:
+  - job_name: vaultbase
+    metrics_path: /metrics
+    authorization: { credentials: <METRICS_TOKEN> }
+    static_configs: [{ targets: ['vaultbase:2226'] }]
+```
+
+Main series: `vaultbase_backup_last_success_timestamp_seconds`, `vaultbase_backup_last_status`, `vaultbase_backup_last_size_bytes`,
+`vaultbase_backup_last_duration_seconds`, `vaultbase_backups_stored_bytes`, `vaultbase_backup_files_missing`, `vaultbase_volume_used_bytes`,
+`vaultbase_volume_limit_bytes`, `vaultbase_jobs{status}`, `vaultbase_agents_online`, `vaultbase_drill_last_passed`.
+
+```yaml
+# alert when a database has not had a successful backup for 26 hours
+- alert: VaultbaseBackupStale
+  expr: time() - vaultbase_backup_last_success_timestamp_seconds > 26 * 3600
+```
+
+The dashboard's **Storage forecast** fits a trend to daily usage. It shows growth per day, a 30-day projection and the days until each volume with a limit is full.
+The same data is at `GET /api/v1/storage-forecast`.
 
 ## Backup types explained
 
@@ -277,16 +394,16 @@ Tools: `list_servers`, `list_plans`, `list_backups`, `run_backup`, `restore_back
 
 ## Engine support matrix
 
-| Engine | Full | Incr / Diff (delta) | Incr / Diff (native) | Snapshot | Restore | Data browser |
-|---|:-:|:-:|:-:|---|:-:|:-:|
-| MySQL | `mysqldump` | ✅ | ✅ binlog | xtrabackup or consistent dump | ✅ | ✅ |
-| MariaDB | `mariadb-dump` | ✅ | ✅ binlog | mariadb-backup or consistent dump | ✅ | ✅ |
-| PostgreSQL | `pg_dump -Fc` | ✅ | ✅ PG 17+ | `pg_basebackup` physical | ✅ | ✅ |
-| SQL Server | `sqlpackage` .dacpac | ✅ | ✅ DIFF / LOG | `COPY_ONLY` .bak or .bacpac | ✅ | – |
-| MongoDB | `mongodump --archive` | ✅ | ✅ oplog | `mongodump --oplog` | ✅ | – |
-| SQLite | online backup API | ✅ | – | `VACUUM INTO` | ✅ | ✅ |
-| Firebird | `gbak -b -g` | ✅ | – | gbak snapshot transaction | ✅ | – |
-| Redis / Valkey | RDB or logical | ✅ | – | RDB | logical format | – |
+| Engine | Full | Incr / Diff (delta) | Incr / Diff (native) | Snapshot | Restore | Point in time | Table-level | Masking | Data browser |
+|---|:-:|:-:|:-:|---|:-:|:-:|:-:|:-:|:-:|
+| MySQL | `mysqldump` | ✅ | ✅ binlog | xtrabackup or consistent dump | ✅ | ✅ binlog | ✅ | ✅ | ✅ |
+| MariaDB | `mariadb-dump` | ✅ | ✅ binlog | mariadb-backup or consistent dump | ✅ | ✅ binlog | ✅ | ✅ | ✅ |
+| PostgreSQL | `pg_dump -Fc` | ✅ | ✅ PG 17+ | `pg_basebackup` physical | ✅ | restore points | ✅ | ✅ | ✅ |
+| SQL Server | `sqlpackage` .dacpac | ✅ | ✅ DIFF / LOG | `COPY_ONLY` .bak or .bacpac | ✅ | ✅ `STOPAT` | – | ✅ | – |
+| MongoDB | `mongodump --archive` | ✅ | ✅ oplog | `mongodump --oplog` | ✅ | ✅ oplog | ✅ | ✅ | – |
+| SQLite | online backup API | ✅ | – | `VACUUM INTO` | ✅ | restore points | ✅ | ✅ | ✅ |
+| Firebird | `gbak -b -g` | ✅ | – | gbak snapshot transaction | ✅ | restore points | – | – | – |
+| Redis / Valkey | RDB or logical | ✅ | – | RDB | logical format | restore points | key patterns | – | – |
 
 ## Configuration reference
 
@@ -311,6 +428,7 @@ All settings are environment variables (or a `.env` file). See [`.env.example`](
 | `OAUTH_*` | – | Google, GitHub, GitLab and OIDC SSO, role mapping, OAuth-only mode |
 | `PG_BIN_DIRS` | auto | Where to look for versioned PostgreSQL clients (`{v}` = major) |
 | `VB_BIN_<TOOL>` | PATH | Override any tool path, e.g. `VB_BIN_MYSQLDUMP` |
+| `METRICS_TOKEN` | – | Bearer token for `GET /metrics` across all organizations |
 | `VAULTBASE_URL` / `VAULTBASE_AGENT_TOKEN` | – | Agent mode |
 
 ## Operations
@@ -333,6 +451,12 @@ node src/cli.js key:reencrypt      # after moving the old key into APP_PREVIOUS_
 ```bash
 npm ci
 npm test        # unit + end-to-end tests (node:test)
+
+# integration tests against real engines in Docker (Linux)
+bash ci/engines.sh up mysql postgres
+PATH=/tmp/vb-wrap:$PATH PG_BIN_DIRS=/tmp/vb-wrap VB_IT=1 VB_IT_ENGINES=mysql,postgres \
+  node --test test/integration/engines.test.js
+bash ci/engines.sh down
 npm start
 ```
 
@@ -349,6 +473,10 @@ public/                  single-page UI (vanilla JS, no build step)
 
 The test suite starts a real server and drives it with SQLite. It runs full → incremental → incremental → differential → incremental → snapshot,
 restores every point and checks row counts, then checks raw downloads, chain-safe deletion, locking, file verification, API tokens, MCP and 2FA.
+The **integration workflow** starts every engine in Docker (MySQL 8.4, MariaDB 11.4, PostgreSQL 17, MongoDB 8 replica set, SQL Server 2022,
+Firebird 5, Redis 7, Valkey 8, MinIO) and runs real backups of every type, native chains, point-in-time restores, table-level and masked restores,
+a drill, and Object Lock. It also starts PostgreSQL on a rebuilt data directory to prove the physical chain works.
+The client tools are thin wrappers around each container's own binaries ([`ci/engines.sh`](ci/engines.sh)).
 Unit tests cover chunk determinism and shift resistance, byte-exact delta reconstruction (gzip, zstd, encryption), GFS retention and TOTP.
 
 ## Limitations
@@ -357,6 +485,9 @@ Unit tests cover chunk determinism and shift resistance, byte-exact delta recons
 - Native MySQL and MongoDB chains replay logs that reference the original database name, so restore them under the same name. Delta chains don't have this limit.
 - PostgreSQL native chains and physical snapshots (PostgreSQL, xtrabackup, mariadb-backup) rebuild a **data directory**. Start a stopped server on it; they are not restored live.
 - RDB files (Redis/Valkey) can't be loaded remotely. Use the `logical` format for backups you can restore from the UI.
+- Point-in-time recovery is second-accurate (binlog and oplog timestamps), and needs a native plan. Other engines restore the closest earlier backup.
+- Table-level restore of a native chain is not supported. Use a delta-strategy backup.
+- Masking runs SQL on the restored copy. Check the result before you hand a staging database to anyone.
 - Delta incrementals save the most on larger databases. A database smaller than one chunk (about 256 KiB) is stored whole.
 
 ## License

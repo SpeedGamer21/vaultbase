@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import * as basicFtp from 'basic-ftp';
+import { uploadStream } from './throttle.js';
 
 export default function ftp(cfg) {
   let client = null;
@@ -21,7 +22,7 @@ export default function ftp(cfg) {
       const cl = await c();
       await cl.ensureDir(path.posix.dirname(rp(key)));
       await cl.cd('/');
-      await cl.uploadFrom(file, rp(key));
+      await cl.uploadFrom(uploadStream(file, cfg), rp(key));
     },
     async get(key, file) { const cl = await c(); await cl.downloadTo(file, rp(key)); },
     async getStream(key) {

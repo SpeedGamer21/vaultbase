@@ -49,11 +49,13 @@ export class Chunker {
 const hashHex = (b) => crypto.createHash('sha256').update(b).digest('hex');
 
 // ---------- Compression ----------
-export function compressor(kind) {
-  if (kind === 'gzip') return zlib.createGzip({ level: 6 });
+export const COMPRESSION_LEVELS = { gzip: { min: 1, max: 9, default: 6 }, zstd: { min: 1, max: 19, default: 6 } };
+export function compressor(kind, level) {
+  const lv = (k) => { const r = COMPRESSION_LEVELS[k]; const n = Number(level); return Number.isInteger(n) && n >= r.min && n <= r.max ? n : r.default; };
+  if (kind === 'gzip') return zlib.createGzip({ level: lv('gzip') });
   if (kind === 'zstd') {
     if (!zlib.createZstdCompress) throw new Error('zstd needs Node.js >= 22.15');
-    return zlib.createZstdCompress({ params: { [zlib.constants.ZSTD_c_compressionLevel]: 6 } });
+    return zlib.createZstdCompress({ params: { [zlib.constants.ZSTD_c_compressionLevel]: lv('zstd') } });
   }
   return new PassThrough();
 }
@@ -74,7 +76,7 @@ class HashCount extends Transform {
  * produce(writable) must write the raw dump into `writable` and resolve when done (without ending it).
  * mode: 'full' (passthrough + manifest) | 'delta' (container with chunks not in `reference`)
  */
-export async function writeArtifact({ produce, outFile, compression = 'gzip', encrypt = false, encryptionKey, mode = 'full', reference = new Set(), onProgress }) {
+export async function writeArtifact({ produce, outFile, compression = 'gzip', compressionLevel, encrypt = false, encryptionKey, mode = 'full', reference = new Set(), onProgress }) {
   const manifest = { cdc: CDC.id, rawSize: 0, rawSha256: null, chunks: [] };
   const rawHash = crypto.createHash('sha256');
   let storedChunks = 0, storedBytes = 0, lastProgress = 0;
@@ -111,7 +113,7 @@ export async function writeArtifact({ produce, outFile, compression = 'gzip', en
 
   const raw = new PassThrough({ highWaterMark: 1024 * 1024 });
   const counter = new HashCount();
-  const stages = [raw, processor, compressor(compression)];
+  const stages = [raw, processor, compressor(compression, compressionLevel)];
   if (encrypt) stages.push(createEncryptStream(encryptionKey));
   stages.push(counter, fs.createWriteStream(outFile));
   const done = pipeline(...stages);

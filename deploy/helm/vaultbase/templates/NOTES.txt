@@ -1,0 +1,14 @@
+Vaultbase is starting.
+
+{{- if .Values.ingress.enabled }}
+Open https://{{ .Values.ingress.host }} and create the first admin account.
+{{- else }}
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "vaultbase.fullname" . }} 2226:{{ .Values.service.port }}
+Then open http://localhost:2226 and create the first admin account.
+{{- end }}
+
+{{- if not .Values.existingSecret }}
+
+Back up the APP_KEY now. Without it, encrypted backups and stored credentials cannot be read:
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "vaultbase.fullname" . }} -o jsonpath='{.data.APP_KEY}' | base64 -d
+{{- end }}

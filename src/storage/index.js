@@ -31,12 +31,17 @@ export async function testVolume(volume) {
   const body = 'vaultbase connection test ' + new Date().toISOString();
   fs.writeFileSync(tmp, body);
   try {
-    await st.put(tmp, key);
-    await st.get(key, back);
-    const got = fs.readFileSync(back, 'utf8');
-    await st.del(key);
-    if (got !== body) throw new Error('Read-back content mismatch');
-    return { ok: true, message: 'Write, read and delete succeeded' };
+    const extra = (await st.check?.()) || null;
+    // A locked test object could not be deleted again: test writes go without the lock.
+    const plain = volume.type === 's3' ? storageFor({ ...volume, config: { ...(volume.config || {}), object_lock_mode: '' } }) : st;
+    try {
+      await plain.put(tmp, key);
+      await plain.get(key, back);
+      const got = fs.readFileSync(back, 'utf8');
+      await plain.del(key);
+      if (got !== body) throw new Error('Read-back content mismatch');
+    } finally { if (plain !== st) await plain.close?.(); }
+    return { ok: true, message: 'Write, read and delete succeeded' + (extra ? '. ' + extra : '') };
   } finally {
     fs.rmSync(tmp, { force: true }); fs.rmSync(back, { force: true });
     await st.close?.();

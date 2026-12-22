@@ -128,7 +128,7 @@ export function buildBackupPayload(job, forAgent = false) {
   return {
     job_id: job.id, snapshot_id: snap.id,
     server: { id: server.id, name: server.name, type: server.type, host: server.host, port: server.port, username: server.username, secret: server.secret, options: server.options },
-    ssh: sshOf(server), database, backup_type: r.backupType, strategy: plan.strategy, compression: plan.compression, encrypted: !!plan.encrypted,
+    ssh: sshOf(server), database, backup_type: r.backupType, strategy: plan.strategy, compression: plan.compression, compression_level: plan.options?.compression_level, encrypted: !!plan.encrypted,
     encryption_key: forAgent && plan.encrypted ? config.backup.encryptionKey : undefined,
     volumes, key_base: keyBase, plan_options: plan.options || {},
     chain: { parent: r.parent ? snapshotForPayload(r.parent) : null, base: r.base ? snapshotForPayload(r.base) : null, refs },
@@ -136,12 +136,7 @@ export function buildBackupPayload(job, forAgent = false) {
   };
 }
 
-export function buildRestorePayload(job, forAgent = false) {
-  const { snapshot_id, target_server_id, target_database, options } = job.payload;
-  const snap = repo.get('snapshots', snapshot_id);
-  if (!snap) throw new Error('Backup no longer exists');
-  const server = repo.get('servers', target_server_id);
-  if (!server) throw new Error('Target server no longer exists');
+function restorePayloadFor(job, snap, server, targetDatabase, options, forAgent) {
   const chain = requiredChain(snap).map(snapshotForPayload);
   for (const s of chain) if (!s.copies.some((c) => c.status === 'uploaded')) throw new Error(`Artifact ${s.filename} has no available copy`);
   if (forAgent && chain.some((s) => s.encrypted)) chain.forEach((s) => (s.encryption_key = config.backup.encryptionKey));
@@ -149,9 +144,187 @@ export function buildRestorePayload(job, forAgent = false) {
   return {
     job_id: job.id,
     server: { id: server.id, name: server.name, type: server.type, host: server.host, port: server.port, username: server.username, secret: server.secret, options: server.options },
-    ssh: sshOf(server), target_database, source_database: snap.database_name, chain, options: options || {},
+    ssh: sshOf(server), target_database: targetDatabase, source_database: snap.database_name, chain, options: options || {},
     hooks: { post_restore: settings.post_restore_hook },
   };
+}
+
+export function buildRestorePayload(job, forAgent = false) {
+  const { target_server_id, target_database, pitr } = job.payload;
+  let { snapshot_id, options = {} } = job.payload;
+  const server = repo.get('servers', target_server_id);
+  if (!server) throw new Error('Target server no longer exists');
+  if (pitr) {
+    const r = resolvePitr(job.org_id, pitr.server_id, pitr.database, pitr.target_time);
+    if (!r) throw new Error(`No backup of ${pitr.database} reaches back to ${new Date(pitr.target_time).toISOString()}`);
+    snapshot_id = r.snapshot.id;
+    options = { ...options, ...(r.stop_at ? { stop_at: r.stop_at } : {}) };
+    jobLog(job.id, 'info', r.mode === 'log'
+      ? `Point in time ${new Date(pitr.target_time).toISOString()}: replaying the chain up to ${r.snapshot.backup_type} ${r.snapshot.created_at} and stopping inside its log`
+      : `Point in time ${new Date(pitr.target_time).toISOString()}: no engine log covers it, using the closest earlier restore point (${r.snapshot.backup_type} ${r.snapshot.created_at})`);
+    repo.update('jobs', job.id, { snapshot_id });
+  }
+  const snap = repo.get('snapshots', snapshot_id);
+  if (!snap) throw new Error('Backup no longer exists');
+  return restorePayloadFor(job, snap, server, target_database, options, forAgent);
+}
+
+// ---------- point-in-time recovery ----------
+const tsOf = (v) => (v == null ? null : typeof v === 'number' ? v : Date.parse(v));
+/** Continuous windows covered by native log chains of a database: [{from, to, plan_id, full_id}]. */
+export function pitrWindows(orgId, serverId, database) {
+  const rows = repo.query('snapshots', "SELECT * FROM snapshots WHERE org_id = ? AND server_id = ? AND database_name = ? AND status = 'completed' AND method = 'native' AND chain_key LIKE '%|native' ORDER BY created_at", orgId, serverId, database);
+  const out = [];
+  for (const full of rows.filter((r) => r.backup_type === 'full')) {
+    const from = tsOf(full.meta?.pitr_from) ?? tsOf(full.created_at);
+    const members = rows.filter((r) => r.id === full.id || r.base_id === full.id);
+    const to = Math.max(...members.map((r) => tsOf(r.meta?.pitr_to) ?? tsOf(r.completed_at || r.created_at)));
+    out.push({ from, to, plan_id: full.plan_id, full_id: full.id, restore_points: members.length });
+  }
+  return out;
+}
+
+/** Pick what to restore for "database as it was at targetMs". mode 'log' stops inside a log; 'point' falls back. */
+export function resolvePitr(orgId, serverId, database, targetMs) {
+  const T = Number(targetMs);
+  const win = pitrWindows(orgId, serverId, database).filter((w) => w.from <= T && T <= w.to).sort((a, b) => b.from - a.from)[0];
+  if (win) {
+    const members = repo.query('snapshots', "SELECT * FROM snapshots WHERE (id = ? OR base_id = ?) AND status = 'completed'", win.full_id, win.full_id)
+      .map((r) => ({ r, to: tsOf(r.meta?.pitr_to) ?? tsOf(r.completed_at || r.created_at) }))
+      .filter((x) => x.to >= T).sort((a, b) => a.to - b.to || (a.r.backup_type === 'full' ? -1 : 1));
+    if (members.length) {
+      const snap = members[0].r;
+      return { snapshot: snap, mode: snap.backup_type === 'full' ? 'point' : 'log', stop_at: snap.backup_type === 'full' ? null : T };
+    }
+  }
+  const point = repo.query('snapshots', "SELECT * FROM snapshots WHERE org_id = ? AND server_id = ? AND database_name = ? AND status = 'completed' AND file_missing = 0 AND created_at <= ? ORDER BY created_at DESC LIMIT 1",
+    orgId, serverId, database, new Date(T).toISOString())[0];
+  return point ? { snapshot: point, mode: 'point', stop_at: null } : null;
+}
+
+export function enqueuePitrRestore({ orgId, sourceServer, database, targetMs, targetServer, targetDatabase, options = {}, userId = null, waitFor = null }) {
+  const fam = (t) => (t === 'mariadb' ? 'mysql' : t === 'valkey' ? 'redis' : t);
+  if (fam(sourceServer.type) !== fam(targetServer.type)) throw Object.assign(new Error(`Cannot restore a ${sourceServer.type} backup into a ${targetServer.type} server`), { status: 422 });
+  if (!waitFor && !resolvePitr(orgId, sourceServer.id, database, targetMs)) throw Object.assign(new Error('No backup of this database is older than that time'), { status: 422 });
+  return repo.insert('jobs', {
+    org_id: orgId, kind: 'restore', status: 'queued', title: `Point-in-time restore ${database} @ ${new Date(targetMs).toISOString().replace('.000', '')} → ${targetServer.name} / ${targetDatabase}`,
+    lock_key: `restore|${targetServer.id}|${targetDatabase}`, server_id: targetServer.id, agent_id: targetServer.agent_id || null, created_by: userId,
+    payload: { pitr: { server_id: sourceServer.id, database, target_time: Number(targetMs) }, target_server_id: targetServer.id, target_database: targetDatabase, options, ...(waitFor ? { wait_for: waitFor } : {}) },
+  });
+}
+
+/** 'wait' while a prerequisite job runs, 'fail' when it did not complete, null when the job may start. */
+export function jobBlocked(job) {
+  const dep = job.payload?.wait_for;
+  if (!dep) return null;
+  const d = repo.get('jobs', dep);
+  if (!d || ['failed', 'cancelled'].includes(d.status)) return 'fail';
+  return d.status === 'completed' ? null : 'wait';
+}
+
+// ---------- restore drills ----------
+export function latestRestorePoint(serverId, database) {
+  // Physical cluster images (pg_basebackup, xtrabackup) restore into a data directory, not a live server: skip them.
+  const rows = repo.query('snapshots', "SELECT * FROM snapshots WHERE server_id = ? AND database_name = ? AND status = 'completed' AND file_missing = 0 ORDER BY created_at DESC LIMIT 50", serverId, database);
+  return rows.find((r) => !['pg-physical', 'physical'].includes(r.meta?.format)) || null;
+}
+
+export function enqueueDrill(drill, { userId = null, trigger = 'manual' } = {}) {
+  const target = repo.get('servers', drill.target_server_id);
+  if (!target) throw new Error('Drill target server no longer exists');
+  return repo.insert('jobs', {
+    org_id: drill.org_id, kind: 'drill', status: 'queued', title: `Restore drill "${drill.name}"`,
+    lock_key: `restore|${target.id}|${drill.target_database}`, server_id: target.id, agent_id: target.agent_id || null, created_by: userId,
+    payload: { drill_id: drill.id, trigger },
+  });
+}
+
+export function buildDrillPayload(job, forAgent = false) {
+  const drill = repo.get('drills', job.payload.drill_id);
+  if (!drill) throw new Error('Drill was deleted');
+  const server = repo.get('servers', drill.target_server_id);
+  if (!server) throw new Error('Drill target server no longer exists');
+  const snap = latestRestorePoint(drill.source_server_id, drill.source_database);
+  if (!snap) throw new Error('No completed backup of the source database to drill');
+  repo.update('jobs', job.id, { snapshot_id: snap.id });
+  jobLog(job.id, 'info', `Drilling ${snap.backup_type} restore point from ${snap.created_at} into ${server.name} / ${drill.target_database}`);
+  const options = { drop: true, ...(drill.options?.mask?.length ? { mask: drill.options.mask } : {}) };
+  return {
+    ...restorePayloadFor(job, snap, server, drill.target_database, options, forAgent),
+    checks: drill.checks || [], drop_after: drill.options?.drop_after !== false,
+    point: { id: snap.id, created_at: snap.created_at, backup_type: snap.backup_type },
+  };
+}
+
+export function finalizeDrill(job, report) {
+  const drill = repo.get('drills', job.payload.drill_id);
+  const failed = (report.checks || []).filter((c) => !c.ok);
+  const status = report.passed ? 'completed' : 'failed';
+  repo.update('jobs', job.id, { status, result: report, progress: 1, finished_at: now(), error: report.passed ? null : `${failed.length} check(s) failed: ${failed.map((c) => c.name).join(', ')}`.slice(0, 500) });
+  if (drill) repo.update('drills', drill.id, { last_run_at: now(), last_status: report.passed ? 'passed' : 'failed', last_result: report, last_job_id: job.id });
+  events.emit('job', { id: job.id, status });
+  if (!report.passed) {
+    notify(job.org_id, 'drill_failed', { body: `Restore drill "${drill?.name}" failed.`, fields: { Checks: failed.map((c) => `${c.name}: ${c.detail}`).join('; ').slice(0, 900) }, error: failed[0]?.detail, action_url: `${config.appUrl}/#/jobs/${job.id}` });
+  } else if (getSettings(job.org_id).notify_on_success) {
+    notify(job.org_id, 'drill_succeeded', { body: `Restore drill "${drill?.name}" passed (${report.checks.length} checks).`, action_url: `${config.appUrl}/#/jobs/${job.id}` });
+  }
+}
+
+// ---------- replication ----------
+export function enqueueReplicate(orgId, snapshotIds, volumeIds, title) {
+  if (!snapshotIds.length || !volumeIds.length) return null;
+  return repo.insert('jobs', {
+    org_id: orgId, kind: 'replicate', status: 'queued', title: title || `Copy ${snapshotIds.length} backup(s) to ${volumeIds.length} volume(s)`,
+    lock_key: `replicate|${orgId}`, payload: { snapshot_ids: snapshotIds, volume_ids: volumeIds },
+  });
+}
+
+export function buildReplicateItems(job) {
+  const vols = (job.payload.volume_ids || []).map(volumeWithSecrets).filter(Boolean);
+  const items = [];
+  for (const id of job.payload.snapshot_ids || []) {
+    const snap = repo.get('snapshots', id);
+    if (!snap || snap.status !== 'completed') continue;
+    const done = new Set(repo.all('snapshot_copies', { snapshot_id: id }).filter((c) => c.status === 'uploaded').map((c) => c.volume_id));
+    const targets = vols.filter((v) => !done.has(v.id));
+    if (targets.length) items.push({ snapshot: snapshotForPayload(snap), volumes: targets });
+  }
+  return items;
+}
+
+export function finalizeReplicate(job, results) {
+  tx(() => {
+    for (const r of results) {
+      const existing = repo.find('snapshot_copies', { snapshot_id: r.snapshot_id, volume_id: r.volume_id });
+      const row = { path: r.path, status: r.status, error: r.error || null, immutable_until: r.immutable_until || null, verified_at: r.status === 'uploaded' ? now() : null };
+      if (existing) repo.update('snapshot_copies', existing.id, row);
+      else repo.insert('snapshot_copies', { snapshot_id: r.snapshot_id, volume_id: r.volume_id, ...row });
+      if (r.status === 'uploaded') repo.update('snapshots', r.snapshot_id, { file_missing: false });
+    }
+  });
+  const failed = results.filter((r) => r.status !== 'uploaded');
+  const summary = { copied: results.length - failed.length, failed: failed.length };
+  repo.update('jobs', job.id, { status: failed.length ? 'failed' : 'completed', result: summary, progress: 1, finished_at: now(), error: failed.length ? `${failed.length} copy(ies) failed: ${failed[0].error}` : null });
+  jobLog(job.id, failed.length ? 'error' : 'info', `${summary.copied} copy(ies) written, ${summary.failed} failed`);
+  events.emit('job', { id: job.id, status: failed.length ? 'failed' : 'completed' });
+  if (failed.length) notify(job.org_id, 'replication_failed', { body: `${failed.length} backup copy(ies) could not be written to a replica volume.`, error: failed[0].error, action_url: `${config.appUrl}/#/jobs/${job.id}` });
+}
+
+// ---------- immutability ----------
+/** ISO date until which some copy of the snapshot cannot be deleted (S3 Object Lock), or null. */
+export function immutableUntil(snapshotId, nowIso = now()) {
+  return q.get('SELECT MAX(immutable_until) u FROM snapshot_copies WHERE snapshot_id = ? AND immutable_until > ?', snapshotId, nowIso)?.u || null;
+}
+
+// ---------- storage usage samples (forecast) ----------
+export function sampleUsage(day = now().slice(0, 10)) {
+  for (const o of repo.all('organizations')) {
+    const total = q.get("SELECT COALESCE(SUM(size),0) b FROM snapshots WHERE org_id = ? AND status = 'completed'", o.id).b;
+    q.run('INSERT INTO usage_samples (org_id, volume_id, day, bytes) VALUES (?, ?, ?, ?) ON CONFLICT(org_id, volume_id, day) DO UPDATE SET bytes = excluded.bytes', o.id, '*', day, total);
+    for (const v of q.all("SELECT c.volume_id id, COALESCE(SUM(s.size),0) b FROM snapshot_copies c JOIN snapshots s ON s.id = c.snapshot_id WHERE s.org_id = ? AND c.status = 'uploaded' AND c.volume_id IS NOT NULL GROUP BY c.volume_id", o.id)) {
+      q.run('INSERT INTO usage_samples (org_id, volume_id, day, bytes) VALUES (?, ?, ?, ?) ON CONFLICT(org_id, volume_id, day) DO UPDATE SET bytes = excluded.bytes', o.id, v.id, day, v.b);
+    }
+  }
 }
 
 // ---------- finalisation ----------
@@ -162,7 +335,7 @@ export async function finalizeBackup(job, result) {
       status: 'completed', filename: result.filename, size: result.size, raw_size: result.raw_size, checksum: result.checksum,
       method: result.method, meta: result.meta, duration_ms: result.duration_ms, completed_at: now(), error: null,
     });
-    for (const c of result.copies) repo.insert('snapshot_copies', { snapshot_id: snap.id, volume_id: c.volume_id, path: c.path, status: c.status, error: c.error || null });
+    for (const c of result.copies) repo.insert('snapshot_copies', { snapshot_id: snap.id, volume_id: c.volume_id, path: c.path, status: c.status, error: c.error || null, immutable_until: c.immutable_until || null });
     repo.update('jobs', job.id, { status: 'completed', result, progress: 1, finished_at: now() });
   });
   jobLog(job.id, 'info', 'Backup completed');
@@ -173,6 +346,13 @@ export async function finalizeBackup(job, result) {
       body: `${snap.backup_type} backup of ${snap.server_name} / ${snap.database_name} completed.`,
       fields: { Server: snap.server_name, Database: snap.database_name, Type: snap.backup_type, Size: result.size }, action_url: `${config.appUrl}/#/jobs/${job.id}`,
     });
+  }
+  const plan = snap.plan_id ? repo.get('plans', snap.plan_id) : null;
+  const replicas = (plan?.replica_volume_ids || []).filter((id) => !result.copies.some((c) => c.volume_id === id && c.status === 'uploaded'));
+  if (replicas.length) {
+    const rj = enqueueReplicate(job.org_id, [snap.id], replicas, `Replicate ${snap.server_name} / ${snap.database_name} ${snap.backup_type}`);
+    jobLog(job.id, 'info', `Replica copy queued (job ${rj.id})`);
+    events.emit('enqueue');
   }
   if (snap.plan_id) {
     try { await applyRetention(snap.plan_id, snap.database_name); } catch (e) { jobLog(job.id, 'warn', 'Retention failed: ' + e.message); }
@@ -256,7 +436,7 @@ export async function applyRetention(planId, database) {
   // failed records
   const failedDays = Number(getSettings(plan.org_id).failed_snapshot_retention_days || 14);
   for (const s of all) if (s.status !== 'completed' && Date.now() - Date.parse(s.created_at) > failedDays * 86400000) doomed.add(s.id);
-  const ids = [...doomed].filter((id) => !all.find((s) => s.id === id)?.locked);
+  const ids = [...doomed].filter((id) => !all.find((s) => s.id === id)?.locked && !immutableUntil(id));
   if (ids.length) await deleteSnapshots(ids, { reason: 'retention' });
   return ids;
 }
@@ -279,6 +459,12 @@ export async function deleteSnapshots(ids, { log = () => {}, reason = 'manual' }
     const s = repo.get('snapshots', id);
     if (!s || s.locked) continue;
     if (s.status === 'running' || s.status === 'pending') continue;
+    const until = immutableUntil(id);
+    if (until) {
+      repo.update('snapshots', id, { status: 'completed', error: `Immutable until ${until} (Object Lock): kept` });
+      log('warn', `${s.filename} is immutable until ${until}: kept`);
+      continue;
+    }
     repo.update('snapshots', id, { status: 'deleting' });
     const copies = repo.all('snapshot_copies', { snapshot_id: id });
     let remaining = 0;
@@ -322,6 +508,13 @@ export async function verifyFiles(orgId, log = () => {}) {
     if (isMissing) missing.push(s);
   }
   log('info', `Verified ${snaps.length} backups: ${missing.length} missing`);
+  // Self-healing: a copy that vanished from one volume is rewritten from a copy that still exists.
+  const repair = q.all("SELECT DISTINCT c.snapshot_id sid, c.volume_id vid FROM snapshot_copies c JOIN snapshots s ON s.id = c.snapshot_id WHERE s.org_id = ? AND s.status = 'completed' AND c.status = 'missing' AND c.volume_id IS NOT NULL AND EXISTS (SELECT 1 FROM snapshot_copies o WHERE o.snapshot_id = c.snapshot_id AND o.status = 'uploaded')", orgId);
+  if (repair.length) {
+    const j = enqueueReplicate(orgId, [...new Set(repair.map((r) => r.sid))], [...new Set(repair.map((r) => r.vid))], `Repair ${repair.length} missing copy(ies)`);
+    log('info', `Queued repair of ${repair.length} missing copy(ies) from surviving copies (job ${j.id})`);
+    events.emit('enqueue');
+  }
   if (missing.length) {
     notify(orgId, 'files_missing', {
       body: `${missing.length} backup file(s) are missing from every volume.`,

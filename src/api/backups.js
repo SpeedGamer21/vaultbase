@@ -5,7 +5,9 @@ import { can } from '../auth.js';
 import { storageFor } from '../storage/index.js';
 import { makeCtx } from '../drivers/index.js';
 import { materializeToFile } from '../backup/engine.js';
-import { requiredChain, dependentsOf, enqueueRestore, enqueueBackup, enqueueSystem, snapshotForPayload, events } from '../jobs/service.js';
+import { requiredChain, dependentsOf, enqueueRestore, enqueueBackup, enqueueSystem, snapshotForPayload, events, immutableUntil } from '../jobs/service.js';
+import { cleanRestoreOptions } from './recovery.js';
+import { linearForecast, reconstructSeries } from '../forecast.js';
 import { cancelJob } from '../jobs/queue.js';
 import { reloadSchedules, validateCron, nextRuns, scheduleSummary } from '../jobs/scheduler.js';
 import { docRouter, owned, httpError, page } from './util.js';
@@ -27,7 +29,24 @@ function snapshotFilters(req) {
 }
 
 function copiesOf(id) {
-  return q.all('SELECT c.id, c.volume_id, c.path, c.status, c.error, c.verified_at, v.name AS volume_name, v.type AS volume_type FROM snapshot_copies c LEFT JOIN volumes v ON v.id = c.volume_id WHERE c.snapshot_id = ?', id);
+  return q.all('SELECT c.id, c.volume_id, c.path, c.status, c.error, c.verified_at, c.immutable_until, v.name AS volume_name, v.type AS volume_type FROM snapshot_copies c LEFT JOIN volumes v ON v.id = c.volume_id WHERE c.snapshot_id = ?', id);
+}
+
+export function forecastOf(org) {
+  const total = q.all("SELECT day, bytes FROM usage_samples WHERE org_id = ? AND volume_id = '*' AND day > ? ORDER BY day", org, new Date(Date.now() - 90 * 86400000).toISOString().slice(0, 10));
+  let series = total, estimated = false;
+  if (total.length < 3) {
+    series = reconstructSeries(q.all("SELECT created_at, size FROM snapshots WHERE org_id = ? AND status = 'completed'", org), 30);
+    estimated = true;
+  }
+  const f = linearForecast(series);
+  const volumes = repo.all('volumes', { org_id: org }, 'name ASC').map((v) => {
+    const s = q.all('SELECT day, bytes FROM usage_samples WHERE org_id = ? AND volume_id = ? ORDER BY day', org, v.id);
+    const used = q.get("SELECT COALESCE(SUM(s.size),0) b FROM snapshot_copies c JOIN snapshots s ON s.id = c.snapshot_id WHERE c.volume_id = ? AND c.status = 'uploaded'", v.id).b;
+    const vf = linearForecast(s);
+    return { id: v.id, name: v.name, type: v.type, used, limit: v.storage_limit || null, growth_per_day: vf ? Math.round(vf.slope_per_day) : null, days_to_full: vf && v.storage_limit ? vf.days_to(v.storage_limit) : null };
+  });
+  return { estimated, series, growth_per_day: f ? Math.round(f.slope_per_day) : null, projection: f ? f.projection : [], volumes };
 }
 
 export function backupRoutes(docs) {
@@ -62,8 +81,9 @@ export function backupRoutes(docs) {
     if (deps.length && !cascade) throw httpError(409, `${deps.length} other backup(s) depend on this selection (incremental/differential chain). Pass cascade=true to delete them as well.`);
     deps.forEach((d) => all.add(d));
     const rows = [...all].map((id) => repo.get('snapshots', id, { org_id: req.org.id })).filter(Boolean);
-    const skipped = rows.filter((r) => r.locked || ['running', 'pending'].includes(r.status)).length;
-    const target = rows.filter((r) => !r.locked && !['running', 'pending'].includes(r.status)).map((r) => r.id);
+    const blocked = (r) => r.locked || ['running', 'pending'].includes(r.status) || !!immutableUntil(r.id);
+    const skipped = rows.filter(blocked).length;
+    const target = rows.filter((r) => !blocked(r)).map((r) => r.id);
     target.forEach((id) => repo.update('snapshots', id, { status: 'deleting' }));
     const job = target.length ? enqueueSystem('delete_snapshots', req.org.id, { ids: target }, `Delete ${target.length} backup(s)`) : null;
     events.emit('enqueue');
@@ -109,11 +129,11 @@ export function backupRoutes(docs) {
     res.setHeader('Content-Type', 'application/octet-stream');
     stream.on('error', (e) => res.destroy(e)).pipe(res).on('finish', () => st.close?.());
   });
-  s.post('/:id/restore', { summary: 'Restore. Body {target_server_id, target_database, options:{drop, parallel, owner_user, target_data_dir, full_instance}}', ability: 'operate-restores' }, can('operate-restores'), (req, res) => {
+  s.post('/:id/restore', { summary: 'Restore. Body {target_server_id, target_database, options:{drop, parallel, owner_user, target_data_dir, full_instance, tables, rename_suffix, mask}}', ability: 'operate-restores' }, can('operate-restores'), (req, res) => {
     const snap = owned('snapshots', req);
     const target = owned('servers', req, req.body.target_server_id || snap.server_id);
     const tdb = req.body.target_database || snap.database_name;
-    const job = enqueueRestore({ snapshot: snap, targetServer: target, targetDatabase: tdb, options: req.body.options || {}, userId: req.user.id, orgId: req.org.id });
+    const job = enqueueRestore({ snapshot: snap, targetServer: target, targetDatabase: tdb, options: cleanRestoreOptions(target.type, req.body.options || {}), userId: req.user.id, orgId: req.org.id });
     events.emit('enqueue');
     audit(req, 'restore.start', snap.id, { target: target.id, database: tdb });
     res.status(202).json(job);
@@ -175,7 +195,7 @@ export function backupRoutes(docs) {
     const fam = (t) => (t === 'mariadb' ? 'mysql' : t === 'valkey' ? 'redis' : t);
     if (fam(src.type) !== fam(tgt.type)) throw httpError(422, 'Source and target must be the same database type');
     const row = { name: b.name ?? prev?.name, source_server_id: src.id, source_database: b.source_database ?? prev?.source_database, target_server_id: tgt.id,
-      target_database: b.target_database ?? prev?.target_database, cron: b.cron ?? prev?.cron, options: b.options ?? prev?.options ?? { drop: true }, enabled: b.enabled ?? prev?.enabled ?? true };
+      target_database: b.target_database ?? prev?.target_database, cron: b.cron ?? prev?.cron, options: cleanRestoreOptions(tgt.type, b.options ?? prev?.options ?? { drop: true }), enabled: b.enabled ?? prev?.enabled ?? true };
     if (!row.name || !row.source_database || !row.target_database || !row.cron) throw httpError(422, 'name, source_database, target_database and cron are required');
     if (src.id === tgt.id && row.source_database === row.target_database) throw httpError(422, 'Target must differ from the source');
     validateCron(row.cron);
@@ -189,7 +209,7 @@ export function backupRoutes(docs) {
     const sr = owned('scheduled_restores', req);
     const snap = repo.query('snapshots', "SELECT * FROM snapshots WHERE server_id = ? AND database_name = ? AND status = 'completed' ORDER BY created_at DESC LIMIT 1", sr.source_server_id, sr.source_database)[0];
     if (!snap) throw httpError(422, 'No completed backup of the source database');
-    const job = enqueueRestore({ snapshot: snap, targetServer: owned('servers', req, sr.target_server_id), targetDatabase: sr.target_database, options: sr.options, userId: req.user.id, orgId: req.org.id });
+    const job = enqueueRestore({ snapshot: snap, targetServer: owned('servers', req, sr.target_server_id), targetDatabase: sr.target_database, options: sr.options || {}, userId: req.user.id, orgId: req.org.id });
     repo.update('scheduled_restores', sr.id, { last_run_at: now() });
     events.emit('enqueue'); res.status(202).json(job);
   });
@@ -210,10 +230,13 @@ export function backupRoutes(docs) {
       missing: repo.count('snapshots', { org_id: org, file_missing: 1 }),
       agents: q.get('SELECT COUNT(*) n, SUM(last_seen_at > ?) online FROM agents WHERE org_id = ?', new Date(Date.now() - 90000).toISOString(), org),
       recent_jobs: q.all("SELECT id, kind, status, title, error, created_at, finished_at FROM jobs WHERE org_id = ? AND kind IN ('backup','restore') ORDER BY created_at DESC LIMIT 10", org),
+      forecast: forecastOf(org),
+      drills: q.get("SELECT COUNT(*) n, SUM(last_status = 'passed') passed, SUM(last_status = 'failed') failed, MAX(last_run_at) last FROM drills WHERE org_id = ?", org),
       upcoming: scheduleSummary().filter((x) => planIds.has(x.name.split(':')[1])).sort((a, b) => (a.next || '').localeCompare(b.next || '')).slice(0, 8)
         .map((x) => { const [, id, type] = x.name.split(':'); return { plan_id: id, plan: repo.get('plans', id)?.name, type, next: x.next }; }),
     });
   });
+  d.get('/storage-forecast', { summary: 'Storage growth: daily usage, 30-day projection and days until each volume is full' }, (req, res) => res.json(forecastOf(req.org.id)));
   d.post('/verify-files', { summary: 'Verify that backup files still exist on their volumes', ability: 'run-backups' }, can('run-backups'), (req, res) => {
     const job = enqueueSystem('verify_files', req.org.id, {}, 'Verify backup files'); events.emit('enqueue'); res.status(202).json(job);
   });

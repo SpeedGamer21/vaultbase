@@ -57,3 +57,6 @@ export const tmpDir = (ctx, name) => { const d = ctx.tmp(name); fs.mkdirSync(d, 
 export const rmrf = (p) => { try { fs.rmSync(p, { recursive: true, force: true }); } catch { /* */ } };
 export const ident = (s) => String(s).replace(/[^\w$.-]/g, '');
 export const basename = (p) => path.basename(p);
+
+/** True for statements that only read (data browser read-only mode and restore-drill checks). */
+export const readOnlySql = (sql) => /^\s*(select|show|explain|describe|desc|with|pragma|values)\b/i.test(String(sql || ''));

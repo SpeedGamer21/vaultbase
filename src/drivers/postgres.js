@@ -3,6 +3,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { run, which, formatCommand } from '../proc.js';
 import { splitFlags, parseList, parseCsv, tarDirInto, untar, tmpDir, rmrf } from './common.js';
+import { parseTocLine, splitTocSql, selectTocEntries, renamePgSqlFile, maskSql } from '../backup/filters.js';
 
 const isWin = process.platform === 'win32';
 const versionCache = new Map();
@@ -32,6 +33,11 @@ const conArgs = (conn) => ['-h', conn.host, '-p', String(conn.port || 5432), '-U
 const env = (conn) => ({ PGPASSWORD: conn.password || '', PGSSLMODE: conn.options?.sslmode || 'prefer', PGCONNECT_TIMEOUT: '15', PGAPPNAME: 'vaultbase' });
 const qi = (s) => '"' + String(s).replace(/"/g, '""') + '"';
 const maint = (conn) => conn.options?.maintenance_db || 'postgres';
+function isPgDump(file) {
+  const head = Buffer.alloc(5); const fd = fs.openSync(file, 'r');
+  try { fs.readSync(fd, head, 0, 5, 0); } finally { fs.closeSync(fd); }
+  return head.toString() === 'PGDMP';
+}
 
 async function psql(conn, ctx, sql, db, extra = []) {
   return run(pgBin('psql'), [...conArgs(conn), '-d', db || maint(conn), '-v', 'ON_ERROR_STOP=1', ...extra, '-c', sql],
@@ -79,17 +85,22 @@ export default {
     await run(bin, args, { env: env(conn), stdout: out, log: ctx.log, signal: ctx.signal, mask: [conn.password] });
     return { format: 'pg-custom' };
   },
-  async restore(conn, db, file, ctx, opts) {
-    if (opts.drop !== false) {
+  async ensureDatabase(conn, db, ctx, drop) {
+    if (drop) {
       ctx.log('info', `Dropping and recreating database ${db}`);
-      await psql(conn, ctx, `DROP DATABASE IF EXISTS ${qi(db)} WITH (FORCE)`).catch(() => psql(conn, ctx, `DROP DATABASE IF EXISTS ${qi(db)}`));
+      await this.dropDatabase(conn, db, ctx);
       await psql(conn, ctx, `CREATE DATABASE ${qi(db)}`);
     } else {
       const ex = await psql(conn, ctx, `SELECT 1 FROM pg_database WHERE datname = '${db.replace(/'/g, "''")}'`, null, ['-At']);
       if (!ex.stdout.trim()) await psql(conn, ctx, `CREATE DATABASE ${qi(db)}`);
     }
-    const head = Buffer.alloc(5); const fd = fs.openSync(file, 'r'); fs.readSync(fd, head, 0, 5, 0); fs.closeSync(fd);
-    if (head.toString() === 'PGDMP') {
+  },
+  async dropDatabase(conn, db, ctx) {
+    await psql(conn, ctx, `DROP DATABASE IF EXISTS ${qi(db)} WITH (FORCE)`).catch(() => psql(conn, ctx, `DROP DATABASE IF EXISTS ${qi(db)}`));
+  },
+  async restore(conn, db, file, ctx, opts) {
+    await this.ensureDatabase(conn, db, ctx, opts.drop !== false);
+    if (isPgDump(file)) {
       const args = [...conArgs(conn), '-d', db, '--no-owner', '--no-privileges', '--exit-on-error'];
       if (opts.drop === false) args.push('--clean', '--if-exists');
       if (opts.parallel) args.push('--jobs=4');
@@ -107,6 +118,50 @@ export default {
   async query(conn, db, sql, ctx) {
     const r = await psql(conn, ctx, sql, db, ['--csv']);
     return parseCsv(r.stdout);
+  },
+  async exec(conn, db, sql, ctx) { await psql(conn, ctx, sql, db); },
+  async rowCounts(conn, db, ctx) {
+    const tables = (await this.listTables(conn, db, ctx)).slice(0, 200);
+    if (!tables.length) return [];
+    const ident = (t) => t.split('.').map(qi).join('.');
+    const r = await psql(conn, ctx, tables.map((t) => `SELECT '${t.replace(/'/g, "''")}', COUNT(*) FROM ${ident(t)}`).join(' UNION ALL '), db, ['-At', '-F', '\t']);
+    return r.stdout.split('\n').filter(Boolean).map((l) => { const [name, n] = l.split('\t'); return { name, rows: Number(n) }; });
+  },
+  async mask(conn, db, rules, ctx) {
+    for (const r of rules) { ctx.log('info', `Masking ${r.table}.${r.column} (${r.method})`); await psql(conn, ctx, maskSql('postgres', r), db); }
+  },
+  /**
+   * Restore only some tables ("schema.table") from a custom-format dump, with their indexes, constraints, triggers
+   * and owned sequences. rename_suffix restores them side by side as <table><suffix> instead of replacing them.
+   */
+  async restoreSelected(conn, db, file, ctx, opts) {
+    if (!isPgDump(file)) throw new Error('Table-level restore needs a pg_dump custom-format backup');
+    const tables = parseList(opts.tables).map((t) => (t.includes('.') ? t : 'public.' + t));
+    const restoreBin = pgBin('pg_restore');
+    const toc = (await run(restoreBin, ['-l', file], { log: ctx.log, signal: ctx.signal })).stdout.split('\n').map(parseTocLine).filter(Boolean);
+    const depTypes = new Set(['INDEX', 'CONSTRAINT', 'FK CONSTRAINT', 'TRIGGER', 'DEFAULT', 'SEQUENCE OWNED BY', 'SEQUENCE', 'COMMENT', 'POLICY', 'ROW SECURITY', 'RULE']);
+    const depList = ctx.tmp('deps.list');
+    fs.writeFileSync(depList, toc.filter((e) => depTypes.has(e.type)).map((e) => e.line).join('\n') + '\n');
+    const depSql = (await run(restoreBin, ['-L', depList, '-f', '-', file], { log: ctx.log, signal: ctx.signal })).stdout;
+    const sel = selectTocEntries(toc, tables, splitTocSql(depSql));
+    if (!sel.found.length) throw new Error(`None of the tables were found in the backup: ${tables.join(', ')}`);
+    if (sel.missing.length) ctx.log('warn', `Not in the backup (skipped): ${sel.missing.join(', ')}`);
+    const keepList = ctx.tmp('keep.list');
+    fs.writeFileSync(keepList, toc.filter((e) => sel.ids.has(e.id)).map((e) => e.line).join('\n') + '\n');
+    await this.ensureDatabase(conn, db, ctx, false);
+    const suffix = opts.rename_suffix || '';
+    ctx.log('info', `Restoring ${sel.found.length} table(s)${suffix ? ` as <name>${suffix}` : ''}: ${sel.found.join(', ')}`);
+    if (!suffix) {
+      await run(restoreBin, [...conArgs(conn), '-d', db, '--no-owner', '--no-privileges', '--exit-on-error', '--clean', '--if-exists', '-L', keepList, file],
+        { env: env(conn), log: ctx.log, signal: ctx.signal, mask: [conn.password] });
+      return;
+    }
+    const plain = ctx.tmp('selected.sql'), renamed = ctx.tmp('renamed.sql');
+    try {
+      await run(restoreBin, ['--no-owner', '--no-privileges', '-L', keepList, '-f', plain, file], { log: ctx.log, signal: ctx.signal });
+      await renamePgSqlFile(plain, renamed, sel.found, sel.sequences, suffix);
+      await run(pgBin('psql'), [...conArgs(conn), '-d', db, '-v', 'ON_ERROR_STOP=1', '-q', '-f', renamed], { env: env(conn), log: ctx.log, signal: ctx.signal, mask: [conn.password] });
+    } finally { rmrf(plain); rmrf(renamed); }
   },
 
   // ---- Native strategy: cluster-level physical chain (pg_basebackup --incremental, PG17+) ----

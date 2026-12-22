@@ -1,5 +1,7 @@
 import path from 'node:path';
 import ssh2 from 'ssh2';
+import { pipeline } from 'node:stream/promises';
+import { rateOf, uploadStream } from './throttle.js';
 
 const { Client } = ssh2;
 
@@ -37,7 +39,8 @@ export default function sftp(cfg) {
     async put(file, key) {
       const s = await session();
       await mkdirp(s, path.posix.dirname(rp(key)));
-      await call(s, 'fastPut', file, rp(key) + '.part');
+      if (rateOf(cfg)) await pipeline(uploadStream(file, cfg), s.createWriteStream(rp(key) + '.part'));
+      else await call(s, 'fastPut', file, rp(key) + '.part');
       try { await call(s, 'unlink', rp(key)); } catch { /* not there */ }
       await call(s, 'rename', rp(key) + '.part', rp(key));
     },

@@ -1,7 +1,13 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import tls from 'node:tls';
+import { once } from 'node:events';
 import { run, which, requireTool, formatCommand } from '../proc.js';
+import { parseList } from './common.js';
+import { globToRegex } from '../backup/filters.js';
+
+// Read-only commands allowed in restore-drill checks.
+const CHECK_COMMANDS = new Set(['DBSIZE', 'EXISTS', 'GET', 'STRLEN', 'TYPE', 'TTL', 'PTTL', 'HLEN', 'HGET', 'LLEN', 'SCARD', 'ZCARD', 'XLEN', 'SISMEMBER', 'HEXISTS']);
 
 // ---------- minimal RESP client ----------
 function encode(args) {
@@ -137,6 +143,43 @@ export default {
       ctx.log('info', `Restored ${sent - errors}/${sent} keys${errors ? `, ${errors} errors` : ''}`);
       if (errors && errors === sent) throw new Error('All RESTORE commands failed');
     } finally { c.close(); }
+  },
+  async query(conn, db, statement, ctx) {
+    const args = String(statement).trim().split(/\s+/).filter(Boolean);
+    const cmdName = (args[0] || '').toUpperCase();
+    if (!CHECK_COMMANDS.has(cmdName)) throw new Error(`Only read-only commands are allowed in checks: ${[...CHECK_COMMANDS].join(', ')}`);
+    const c = await connect(conn);
+    try {
+      await c.cmd('SELECT', dbIndex(conn, db));
+      const v = await c.cmd(cmdName, ...args.slice(1));
+      return { columns: ['result'], rows: [[Buffer.isBuffer(v) ? v.toString() : v]] };
+    } finally { c.close(); }
+  },
+  async rowCounts(conn, db) {
+    const c = await connect(conn);
+    try { await c.cmd('SELECT', dbIndex(conn, db)); return [{ name: 'keys', rows: Number(await c.cmd('DBSIZE')) }]; } finally { c.close(); }
+  },
+  async dropDatabase(conn, db, ctx) {
+    const c = await connect(conn);
+    try { await c.cmd('SELECT', dbIndex(conn, db)); ctx.log('info', `FLUSHDB on db${dbIndex(conn, db)}`); await c.cmd('FLUSHDB'); } finally { c.close(); }
+  },
+  /** Restore only keys matching the glob patterns in opts.tables (e.g. "session:*"). Never flushes. */
+  async restoreSelected(conn, db, file, ctx, opts) {
+    const res = parseList(opts.tables).map(globToRegex);
+    const out = ctx.tmp('selected.resp');
+    const w = fs.createWriteStream(out);
+    const p = new RespParser(); let kept = 0, total = 0;
+    for await (const chunk of fs.createReadStream(file)) {
+      p.push(chunk); let v;
+      while ((v = p.next()) !== undefined) {
+        total++;
+        if (Array.isArray(v) && v[1] && res.some((re) => re.test(v[1].toString()))) { kept++; if (!w.write(encode(v))) await once(w, 'drain'); }
+      }
+    }
+    w.end(); await once(w, 'finish');
+    ctx.log('info', `${kept} of ${total} keys match ${parseList(opts.tables).join(', ')}`);
+    if (!kept) throw new Error('No key in the backup matches the patterns');
+    try { await this.restore(conn, db, out, ctx, { ...opts, drop: false }); } finally { fs.rmSync(out, { force: true }); }
   },
   async snapshot(conn, _db, out, ctx) { ctx.log('info', 'RDB point-in-time snapshot'); return { ...(await rdb(conn, out, ctx)), ext: '.rdb' }; },
   async restoreSnapshot(conn, db, file, ctx, opts) { return this.restore(conn, db, file, ctx, opts); },

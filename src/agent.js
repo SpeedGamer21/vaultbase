@@ -2,7 +2,7 @@
 //   VAULTBASE_URL=https://vaultbase.example.com VAULTBASE_AGENT_TOKEN=vba_... node src/agent.js
 import os from 'node:os';
 import { config } from './config.js';
-import { executeBackup, executeRestore } from './backup/engine.js';
+import { executeBackup, executeRestore, executeDrill } from './backup/engine.js';
 
 const URL_ = config.agent.url, TOKEN = config.agent.token;
 if (!URL_ || !TOKEN) { console.error('Set VAULTBASE_URL and VAULTBASE_AGENT_TOKEN'); process.exit(1); }
@@ -32,7 +32,9 @@ async function runJob(job, payload) {
   const flusher = setInterval(() => flushLogs(job.id), 5000);
   const timeout = job.timeout_minutes ? setTimeout(() => { log('error', 'Timeout'); ac.abort(); }, job.timeout_minutes * 60000) : null;
   try {
-    const result = job.kind === 'backup' ? await executeBackup(payload, { log, signal: ac.signal }) : await executeRestore(payload, { log, signal: ac.signal });
+    const exec = { backup: executeBackup, restore: executeRestore, drill: executeDrill }[job.kind];
+    if (!exec) throw new Error('Unsupported job kind ' + job.kind);
+    const result = await exec(payload, { log, signal: ac.signal });
     await flushLogs(job.id);
     await api(`/jobs/${job.id}/complete`, { result });
   } catch (e) {

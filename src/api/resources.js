@@ -6,7 +6,9 @@ import { driverFor, withConnection, makeCtx } from '../drivers/index.js';
 import { testVolume, storageFor } from '../storage/index.js';
 import { testSsh, generateKeyPair, fingerprint } from '../ssh.js';
 import { sendTo } from '../notify.js';
-import { enqueueBackup, events } from '../jobs/service.js';
+import { enqueueBackup, enqueueReplicate, events } from '../jobs/service.js';
+import { readOnlySql } from '../drivers/common.js';
+import { COMPRESSION_LEVELS } from '../backup/artifact.js';
 import { reloadSchedules, validateCron, nextRuns } from '../jobs/scheduler.js';
 import { docRouter, owned, httpError, serializeServer, serializeVolume, serializeChannel, serializeSsh } from './util.js';
 
@@ -97,7 +99,7 @@ export function resourcesRoutes(docs) {
     if (!d.query || !DB_TYPES[server.type].browse) throw httpError(422, 'Data browser is available for MySQL, MariaDB, PostgreSQL and SQLite');
     const sql = String(req.body.sql || '').trim();
     if (!sql) throw httpError(422, 'SQL is required');
-    if (!req.body.allow_write && !/^\s*(select|show|explain|describe|desc|with|pragma|values)\b/i.test(sql)) throw httpError(422, 'Read-only mode: enable "allow writes" to run modifying statements');
+    if (!req.body.allow_write && !readOnlySql(sql)) throw httpError(422, 'Read-only mode: enable "allow writes" to run modifying statements');
     audit(req, 'server.query', server.id, { database: req.body.database, sql: sql.slice(0, 500) });
     const t = Date.now();
     try { const r = await withServerConn(server, (conn, ctx) => d.query(conn, req.body.database, sql, ctx)); res.json({ ...r, rows: r.rows.slice(0, 1000), ms: Date.now() - t }); }
@@ -167,7 +169,7 @@ export function resourcesRoutes(docs) {
   v.delete('/:id', { summary: 'Delete a volume', ability: 'manage-volumes' }, can('manage-volumes'), (req, res) => {
     const x = owned('volumes', req);
     if (repo.count('snapshot_copies', { volume_id: x.id })) throw httpError(409, 'Volume still holds backups: delete them first');
-    if (repo.all('plans', { org_id: req.org.id }).some((p) => (p.volume_ids || []).includes(x.id))) throw httpError(409, 'Volume is used by a backup plan');
+    if (repo.all('plans', { org_id: req.org.id }).some((p) => (p.volume_ids || []).includes(x.id) || (p.replica_volume_ids || []).includes(x.id))) throw httpError(409, 'Volume is used by a backup plan');
     repo.del('volumes', x.id); res.status(204).end();
   });
   const volTest = async (res, vol) => { try { res.json(await testVolume(vol)); } catch (e) { res.json({ ok: false, error: e.message }); } };
@@ -186,6 +188,7 @@ export function resourcesRoutes(docs) {
     const row = {
       server_id: server.id, name: b.name ?? prev?.name ?? `${server.name} backups`,
       databases: b.databases ?? prev?.databases ?? [], volume_ids: b.volume_ids ?? prev?.volume_ids ?? [],
+      replica_volume_ids: b.replica_volume_ids ?? prev?.replica_volume_ids ?? [],
       compression: b.compression ?? prev?.compression ?? getSettings(req.org.id).default_compression,
       encrypted: b.encrypted ?? prev?.encrypted ?? false, strategy: b.strategy ?? prev?.strategy ?? 'delta',
       schedules: b.schedules ?? prev?.schedules ?? [], retention: b.retention ?? prev?.retention ?? { mode: 'gfs', daily: 7, weekly: 4, monthly: 12, snapshots_keep: 0 },
@@ -197,6 +200,16 @@ export function resourcesRoutes(docs) {
     if (row.strategy === 'native' && !def.native.length) throw httpError(422, `${def.label} has no native incremental mechanism: use the delta strategy`);
     if (!row.volume_ids.length) throw httpError(422, 'Select at least one volume');
     for (const id of row.volume_ids) owned('volumes', req, id);
+    row.replica_volume_ids = [...new Set(row.replica_volume_ids)].filter((id) => !row.volume_ids.includes(id));
+    for (const id of row.replica_volume_ids) owned('volumes', req, id);
+    const lvl = row.options.compression_level;
+    if (lvl === '' || lvl === null || lvl === undefined) delete row.options.compression_level;
+    else {
+      const range = COMPRESSION_LEVELS[row.compression];
+      if (!range) throw httpError(422, 'Compression level needs gzip or zstd');
+      if (!Number.isInteger(Number(lvl)) || Number(lvl) < range.min || Number(lvl) > range.max) throw httpError(422, `${row.compression} level must be ${range.min}–${range.max}`);
+      row.options.compression_level = Number(lvl);
+    }
     if (!Array.isArray(row.databases) || !row.databases.length) throw httpError(422, 'Select at least one database');
     for (const sc of row.schedules) {
       if (!BACKUP_TYPES[sc.type]) throw httpError(422, 'Unknown backup type ' + sc.type);
@@ -220,6 +233,11 @@ export function resourcesRoutes(docs) {
     const prev = owned('plans', req);
     const x = repo.update('plans', prev.id, planRow(req, req.body, prev));
     reloadSchedules(); audit(req, 'plan.update', x.id);
+    const added = (x.replica_volume_ids || []).filter((id) => !(prev.replica_volume_ids || []).includes(id));
+    if (added.length && req.body.replicate_existing) {
+      const ids = repo.query('snapshots', "SELECT id FROM snapshots WHERE plan_id = ? AND status = 'completed'", x.id).map((r) => r.id);
+      if (enqueueReplicate(req.org.id, ids, added, `Copy ${ids.length} existing backup(s) of "${x.name}" to new replica volume(s)`)) events.emit('enqueue');
+    }
     res.json(planOut(x));
   });
   p.delete('/:id', { summary: 'Delete a backup plan (backups are kept)', ability: 'manage-database-servers' }, can('manage-database-servers'), (req, res) => {

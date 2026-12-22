@@ -10,8 +10,9 @@ import {
 import { enabledProviders } from '../oauth.js';
 import { mailConfigured, sendMail } from '../notify.js';
 import {
-  ABILITIES, DB_TYPES, VOLUME_TYPES, NOTIFY_TYPES, NOTIFY_EVENTS, BACKUP_TYPES, STRATEGIES, COMPRESSIONS, SYSTEM_ROLES,
-} from '../schemas.js';
+  ABILITIES, DB_TYPES, VOLUME_TYPES, NOTIFY_TYPES, NOTIFY_EVENTS, BACKUP_TYPES, STRATEGIES, COMPRESSIONS, SYSTEM_ROLES, MASK_METHODS, CHECK_KINDS } from '../schemas.js';
+import { CHECK_OPS } from '../backup/filters.js';
+import { COMPRESSION_LEVELS } from '../backup/artifact.js';
 import { which } from '../proc.js';
 import { docRouter, httpError, serializeUser, page } from './util.js';
 
@@ -118,6 +119,7 @@ export function accountRoutes(docs) {
     res.json({
       db_types: DB_TYPES, volume_types: VOLUME_TYPES, notify_types: NOTIFY_TYPES, notify_events: NOTIFY_EVENTS, backup_types: BACKUP_TYPES,
       strategies: STRATEGIES, compressions: Object.keys(COMPRESSIONS), abilities: ABILITIES, system_roles: Object.keys(SYSTEM_ROLES), timezone: config.tz,
+      mask_methods: MASK_METHODS, check_kinds: CHECK_KINDS, check_ops: CHECK_OPS, compression_levels: COMPRESSION_LEVELS,
       tools: Object.fromEntries(tools.map((t) => [t, !!which(t)])),
     });
   });

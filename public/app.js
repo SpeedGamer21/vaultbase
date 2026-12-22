@@ -88,6 +88,8 @@ const ICONS = {
   play: '<path d="M8 5v14l11-7z"/>',
   lock: '<path d="M7 10V7a5 5 0 0 1 10 0v3h1v12H6V10zm2 0h6V7a3 3 0 0 0-6 0z"/>',
   moon: '<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>',
+  check: '<path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5zm-1.2 14.2-3.5-3.5 1.4-1.4 2.1 2.1 4.9-4.9 1.4 1.4z"/>',
+  clock: '<path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm1 5v5.4l3.6 2.2-1 1.7L11 13.5V7z"/>',
 };
 const icon = (n) => { const el = s('svg', { viewBox: '0 0 24 24', fill: 'currentColor', 'aria-hidden': 'true' }); el.innerHTML = ICONS[n] || ''; return el; };
 const LOGO = '<svg viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#2370cd"/><path d="M8 10c0-1.7 3.6-3 8-3s8 1.3 8 3v12c0 1.7-3.6 3-8 3s-8-1.3-8-3z" fill="none" stroke="#fff" stroke-width="2"/><path d="M8 10c0 1.7 3.6 3 8 3s8-1.3 8-3M8 16c0 1.7 3.6 3 8 3s8-1.3 8-3" fill="none" stroke="#fff" stroke-width="2"/><path d="m19 21 2 2 4-4" stroke="#7ee08a" stroke-width="2.2" fill="none"/></svg>';
@@ -217,7 +219,7 @@ function shell() {
         nav('/', 'Dashboard', 'dash'),
         h('div', { class: 'nav-section' }, 'Backups'),
         nav('/servers', 'Database servers', 'server'), nav('/plans', 'Backup plans', 'plan'), nav('/backups', 'Backups', 'archive'),
-        nav('/jobs', 'Jobs', 'jobs'), nav('/scheduled-restores', 'Scheduled restores', 'restore'), nav('/browser', 'Data browser', 'table', can('use-adminer')),
+        nav('/jobs', 'Jobs', 'jobs'), nav('/scheduled-restores', 'Scheduled restores', 'restore'), nav('/drills', 'Restore drills', 'check'), nav('/browser', 'Data browser', 'table', can('use-adminer')),
         h('div', { class: 'nav-section' }, 'Infrastructure'),
         nav('/volumes', 'Storage volumes', 'volume'), nav('/ssh', 'SSH tunnels', 'key'), nav('/agents', 'Agents', 'agent'),
         h('div', { class: 'nav-section' }, 'Configuration'),
@@ -346,8 +348,11 @@ route('/', async () => {
       tile('Last 24 hours', h('span', l.completed || 0, h('span', { class: 'muted', style: { fontSize: '15px', fontWeight: 500 } }, ' ok')), `${l.failed || 0} failed · ${l.running || 0} in progress`),
       tile('Space saved', Math.round(saved * 100) + '%', `${bytes(t.raw)} of dumps → ${bytes(t.bytes)} (delta + compression)`),
       tile('Missing files', d.missing, 'checked daily', can('run-backups') ? h('div', { style: { marginTop: '6px' } }, act('Verify now', async () => { const j = await api.post('/api/v1/verify-files'); toast('Verification started'); go('#/jobs/' + j.id); }, 'sm')) : null),
-      tile('Agents online', `${d.agents?.online || 0}/${d.agents?.n || 0}`, 'remote workers')),
+      tile('Agents online', `${d.agents?.online || 0}/${d.agents?.n || 0}`, 'remote workers'),
+      tile('Restore drills', d.drills?.n ? h('span', d.drills.passed || 0, h('span', { class: 'muted', style: { fontSize: '15px', fontWeight: 500 } }, ` / ${d.drills.n} passing`)) : '–',
+        d.drills?.n ? (d.drills.failed ? h('span', { style: { color: 'var(--crit-text)' } }, `${d.drills.failed} failing · last ${ago(d.drills.last)}`) : `last run ${ago(d.drills.last)}`) : h('a', { href: '#/drills' }, 'Set up a drill'))),
     dailyChart(d.daily),
+    d.forecast ? forecastChart(d.forecast) : null,
     h('div', { class: 'grid-2' },
       card('By backup type', table([
         { label: 'Type', render: (r) => typeBadge(r.backup_type) }, { label: 'Count', key: 'n', class: 'num right' },
@@ -422,6 +427,7 @@ route('/servers/:id', async ({ id }) => {
   return h('div', { class: 'stack' },
     pageHead(srv.name, `${def.label} · ${srv.type === 'sqlite' ? 'local files' : srv.host + ':' + srv.port}`,
       can('use-adminer') && def.browse ? h('a', { class: 'btn', href: '#/browser?server=' + id }, icon('table'), 'Browse data') : null,
+      can('operate-restores') && def.restore ? h('button', { onclick: () => pitrModal({ server_id: srv.id, db_type: srv.type, database_name: plans[0]?.databases?.[0] || '' }) }, icon('clock'), 'Restore to a point in time') : null,
       can('manage-database-servers') ? h('button', { onclick: () => serverForm(srv) }, 'Edit') : null,
       can('manage-database-servers') ? h('button', { class: 'primary', onclick: () => planForm(null, srv.id) }, icon('plus'), 'New backup plan') : null),
     h('div', { class: 'grid-2' },
@@ -429,7 +435,10 @@ route('/servers/:id', async ({ id }) => {
         h('dt', 'Engine'), h('dd', def.label), h('dt', 'Username'), h('dd', srv.username || '–'),
         h('dt', 'Restore'), h('dd', def.restore === true ? 'Supported' : def.restore === 'logical' ? 'Logical format only' : 'No'),
         h('dt', 'Snapshot'), h('dd', def.snapshot),
-        h('dt', 'Native incrementals'), h('dd', def.native.length ? def.nativeNote : 'Not available — delta strategy is used'))),
+        h('dt', 'Native incrementals'), h('dd', def.native.length ? def.nativeNote : 'Not available — delta strategy is used'),
+        h('dt', 'Point-in-time'), h('dd', def.pitr ? 'Any second covered by a native chain' : 'Closest restore point'),
+        h('dt', 'Table-level restore'), h('dd', def.selective ? `Yes (${def.selective})` : 'Whole database only'),
+        h('dt', 'Masking'), h('dd', def.mask ? 'Yes' : 'No'))),
       card('Databases', dbBox)),
     card('Backup plans', plansTable(plans, { [srv.id]: srv })),
     card('Recent backups', snapshotsTable(snaps.data), h('a', { class: 'small', href: '#/backups?server_id=' + id }, 'All backups')));
@@ -500,6 +509,12 @@ async function planForm(existing, serverId) {
   const volChecks = volumes.map((v) => h('input', { type: 'checkbox', value: v.id, checked: p.volume_ids.includes(v.id) }));
   // compression / strategy
   const comp = select(S.meta.compressions.map((c) => [c, c]), p.compression);
+  const level = h('input', { type: 'number', value: p.options?.compression_level ?? '', placeholder: 'default', style: { width: '110px' } });
+  const levelHelp = h('span', { class: 'help' });
+  const drawLevel = () => { const r = S.meta.compression_levels[comp.value]; level.disabled = !r; levelHelp.textContent = r ? `${r.min}–${r.max}, default ${r.default}. Higher is smaller and slower.` : 'No compression'; };
+  comp.addEventListener('change', drawLevel); drawLevel();
+  const replicaChecks = volumes.map((v) => h('input', { type: 'checkbox', value: v.id, checked: (p.replica_volume_ids || []).includes(v.id) }));
+  const replExisting = h('input', { type: 'checkbox', checked: true });
   const enc = h('input', { type: 'checkbox', checked: p.encrypted });
   const strat = h('select'); const stratHelp = h('div', { class: 'help' });
   const drawStrategy = () => {
@@ -545,7 +560,12 @@ async function planForm(existing, serverId) {
     h('fieldset', h('legend', 'Databases'), dbList, h('div', { class: 'row' }, manual, h('button', { class: 'sm', onclick: (e) => { e.preventDefault(); loadDbs(); } }, 'Reload from server'))),
     h('fieldset', h('legend', 'Storage'), h('div', { class: 'checks' }, volumes.map((v, i) => h('label', { class: 'check' }, volChecks[i], v.name, h('span', { class: 'muted small' }, `(${v.type})`)))),
       h('div', { class: 'help' }, 'Each backup is copied to every selected volume.'),
-      h('div', { class: 'form-grid' }, field('Compression', comp), field('Strategy', strat)), stratHelp,
+      h('details', { open: (p.replica_volume_ids || []).length ? true : null }, h('summary', 'Replica volumes (copied after the backup finishes)'),
+        h('div', { class: 'stack', style: { gap: '6px', marginTop: '8px' } },
+          h('div', { class: 'checks' }, volumes.map((v, i) => h('label', { class: 'check' }, replicaChecks[i], v.name, h('span', { class: 'muted small' }, `(${v.type})`)))),
+          h('div', { class: 'help' }, 'For off-site or slow storage: the backup job does not wait for these copies; failed copies are reported and repaired by the daily verification.'),
+          existing ? h('label', { class: 'check' }, replExisting, 'Also copy existing backups to newly ticked replicas') : null)),
+      h('div', { class: 'form-grid' }, field('Compression', comp), field('Compression level', h('div', { class: 'row' }, level, levelHelp)), field('Strategy', strat)), stratHelp,
       h('label', { class: 'check' }, enc, 'Encrypt backups (AES-256-GCM with BACKUP_ENCRYPTION_KEY)')),
     h('fieldset', h('legend', 'Schedules'), h('div', { class: 'help' }, 'Combine types, e.g. weekly full + daily differential + hourly incremental. Cron is evaluated in ', S.meta.timezone, '.'), schedRows,
       h('div', h('button', { class: 'sm', onclick: (e) => { e.preventDefault(); addSched(); } }, icon('plus'), 'Add schedule'))),
@@ -566,8 +586,9 @@ async function planForm(existing, serverId) {
         : mode === 'simple' ? { mode, days: n('days'), snapshots_keep: n('snapshots_keep') } : mode === 'count' ? { mode, count: n('count'), snapshots_keep: n('snapshots_keep') } : { mode, snapshots_keep: n('snapshots_keep') };
       const b = {
         server_id: serverSel.value, name: name.value || undefined, databases: [...selected], volume_ids: volChecks.filter((c) => c.checked).map((c) => c.value),
+        replica_volume_ids: replicaChecks.filter((c) => c.checked).map((c) => c.value), replicate_existing: replExisting.checked,
         compression: comp.value, encrypted: enc.checked, strategy: strat.value, schedules: [...schedRows.children].map((x) => x.collect()),
-        retention, options: { exclude_tables: excl.value || undefined, extra_flags: flags.value || undefined }, timeout_minutes: Number(timeout.value), enabled: enabled.checked,
+        retention, options: { exclude_tables: excl.value || undefined, extra_flags: flags.value || undefined, compression_level: level.disabled || level.value === '' ? null : Number(level.value) }, timeout_minutes: Number(timeout.value), enabled: enabled.checked,
       };
       if (existing) await api.patch('/api/v1/backup-plans/' + existing.id, b); else await api.post('/api/v1/backup-plans', b);
       m.close(); toast('Plan saved', 'ok'); refresh();
@@ -628,6 +649,7 @@ route('/backups', async (_p, q) => {
         if (!(await confirmBox(`Delete ${selected.size} backup(s) from all volumes?`))) return;
         const r = await deleteWithCascade([...selected]); if (r) { toast(`${r.queued} deletion(s) queued${r.skipped ? `, ${r.skipped} locked/in-progress skipped` : ''}`); refresh(); }
       }, 'danger') : null,
+      can('run-backups') ? act('Copy selected to volume…', async () => { if (!selected.size) return toast('Select backups first'); await copyModal([...selected]); }) : null,
       can('delete-snapshots') && Object.keys(q).some((k) => !['page', 'per_page'].includes(k)) ? act('Delete all matching', async () => {
         if (!(await confirmBox(`Delete all ${res.total} backups matching the current filters?`))) return;
         const { page, per_page, ...filters } = q; const r = await deleteWithCascade([], { filters }); if (r) { toast(`${r.queued} deletion(s) queued`); refresh(); }
@@ -649,6 +671,7 @@ route('/backups/:id', async ({ id }) => {
   return h('div', { class: 'stack' },
     pageHead(`${S.meta.backup_types[sn.backup_type]?.label || sn.backup_type} backup`, `${sn.server_name} / ${sn.database_name}`,
       sn.status === 'completed' && can('operate-restores') ? h('button', { class: 'primary', onclick: () => restoreModal(sn) }, icon('restore'), 'Restore') : null,
+      sn.status === 'completed' && can('operate-restores') ? h('button', { onclick: () => pitrModal(sn) }, icon('clock'), 'Point in time…') : null,
       sn.status === 'completed' && can('download-snapshots') ? h('a', { class: 'btn', href: `/api/v1/snapshots/${id}/download` }, 'Download archive') : null,
       sn.status === 'completed' && can('download-snapshots') ? h('a', { class: 'btn', href: `/api/v1/snapshots/${id}/download?format=raw`, title: 'Decrypted, decompressed and (for delta chains) reconstructed — ready for native tools' }, 'Download restorable dump') : null,
       can('delete-snapshots') ? act(sn.locked ? 'Unlock' : 'Lock', async () => { await api.post(`/api/v1/snapshots/${id}/lock`, { locked: !sn.locked }); refresh(); }) : null,
@@ -673,7 +696,8 @@ route('/backups/:id', async ({ id }) => {
         h('dt', 'Trigger'), h('dd', sn.trigger || '–'),
         h('dt', 'Job'), h('dd', sn.job_id ? h('a', { href: '#/jobs/' + sn.job_id }, 'View logs') : '–'))),
       h('div', { class: 'stack' },
-        card('Copies', table([{ label: 'Volume', render: (c) => c.volume_name || 'deleted' }, { label: 'Status', render: (c) => badge(c.status) }, { label: 'Verified', render: (c) => ago(c.verified_at) }, { label: 'Path', render: (c) => h('code', { class: 'small' }, c.path) }], sn.copies, { empty: 'No copies.' })),
+        card('Copies', table([{ label: 'Volume', render: (c) => c.volume_name || 'deleted' }, { label: 'Status', render: (c) => h('div', { class: 'row' }, badge(c.status), c.immutable_until && Date.parse(c.immutable_until) > Date.now() ? h('span', { class: 'badge warn', title: 'S3 Object Lock: cannot be deleted or changed until then' }, icon('lock'), 'immutable until ' + new Date(c.immutable_until).toLocaleDateString()) : null) }, { label: 'Verified', render: (c) => ago(c.verified_at) }, { label: 'Path', render: (c) => h('code', { class: 'small' }, c.path) }], sn.copies, { empty: 'No copies.' }),
+          sn.status === 'completed' && can('run-backups') ? act('Copy to volume…', () => copyModal([sn.id]), 'sm') : null),
         card('Depends on this backup', sn.dependents.length ? h('div', { class: 'chain' }, sn.dependents.map((d) => h('a', { class: 'link', href: '#/backups/' + d.id }, typeBadge(d.backup_type), ' ', ago(d.created_at)))) : h('span', { class: 'muted' }, 'Nothing — safe to delete.')),
         sn.meta ? card('Engine metadata', h('pre', JSON.stringify(Object.fromEntries(Object.entries(sn.meta).filter(([k]) => k !== 'manifest')), null, 2))) : null)));
 });
@@ -690,6 +714,10 @@ async function restoreModal(sn) {
   const fullInst = h('input', { type: 'checkbox' });
   const physical = sn.method === 'native' && sn.db_type === 'postgres' || sn.meta?.format === 'physical' || sn.meta?.format === 'pg-physical';
   const isPg = sn.db_type === 'postgres';
+  const def = S.meta.db_types[sn.db_type] || {};
+  const logChain = sn.method === 'native' && detail.chain.length > 1;
+  const picker = def.selective && !physical && !logChain ? tablePicker(sn.server_id, sn.database_name, def.selective) : null;
+  const mask = def.mask ? maskEditor() : null;
   const m = modal('Restore backup', h('div', { class: 'form' },
     h('div', { class: 'alert info' }, `${S.meta.backup_types[sn.backup_type].label} from ${new Date(sn.created_at).toLocaleString()} · chain of ${detail.chain.length} artifact(s), ${bytes(detail.restore_size)} to download`),
     h('div', { class: 'form-grid' }, field('Target server', tgt), field(sn.db_type === 'sqlite' ? 'Target file path' : 'Target database', db)),
@@ -698,10 +726,15 @@ async function restoreModal(sn) {
     isPg && !physical ? h('label', { class: 'check' }, parallel, 'Parallel restore (pg_restore --jobs=4)') : null,
     isPg && !physical ? field('Transfer ownership to', owner) : null,
     sn.db_type === 'mongodb' && sn.backup_type === 'snapshot' ? h('label', { class: 'check' }, fullInst, 'Restore the whole instance with oplog replay') : null,
-    h('div', { class: 'alert warn' }, 'The target database will be overwritten.')), {
+    picker ? h('details', h('summary', `Restore only some ${def.selective}`), h('div', { style: { marginTop: '10px' } }, picker.el)) : null,
+    def.selective && logChain ? h('div', { class: 'help' }, 'Table-level restore is not available for log-replay chains; pick the full backup, or restore the whole chain into a new database.') : null,
+    mask ? h('details', h('summary', 'Mask sensitive data (for staging copies)'), h('div', { style: { marginTop: '10px' } }, mask.el)) : null,
+    h('div', { class: 'alert warn' }, 'The target database will be overwritten (only the selected tables when you pick some).')), {
+    wide: !!(picker || mask),
     actions: [h('button', { onclick: () => m.close() }, 'Cancel'), act('Start restore', async () => {
       if (!(await confirmBox(`Overwrite "${db.value}" on ${tgt.selectedOptions[0]?.textContent}?`, { ok: 'Restore' }))) return;
-      const job = await api.post(`/api/v1/snapshots/${sn.id}/restore`, { target_server_id: tgt.value, target_database: db.value, options: { drop: drop.checked, parallel: parallel.checked, owner_user: owner.value || undefined, target_data_dir: dataDir.value || undefined, full_instance: fullInst.checked } });
+      const sel = picker ? picker.collect() : {};
+      const job = await api.post(`/api/v1/snapshots/${sn.id}/restore`, { target_server_id: tgt.value, target_database: db.value, options: { drop: drop.checked, parallel: parallel.checked, owner_user: owner.value || undefined, target_data_dir: dataDir.value || undefined, full_instance: fullInst.checked, ...sel, mask: mask ? mask.collect() : undefined } });
       m.close(); toast('Restore queued', 'ok'); go('#/jobs/' + job.id);
     }, 'primary')],
   });
@@ -725,7 +758,7 @@ route('/jobs', async (_p, q) => {
   const setQ = (k, v) => { const n = new URLSearchParams(q); if (v) n.set(k, v); else n.delete(k); go('#/jobs?' + n); };
   return h('div', { class: 'stack' }, pageHead('Jobs', 'Backups, restores and maintenance — live'),
     h('div', { class: 'row' },
-      select([['', 'All kinds'], ['backup', 'Backups'], ['restore', 'Restores'], ['delete_snapshots', 'Deletions'], ['verify_files', 'Verification'], ['retention', 'Retention']], q.kind, { style: { width: '160px' }, onchange: (e) => setQ('kind', e.target.value) }),
+      select([['', 'All kinds'], ['backup', 'Backups'], ['restore', 'Restores'], ['delete_snapshots', 'Deletions'], ['verify_files', 'Verification'], ['retention', 'Retention'], ['drill', 'Restore drills'], ['replicate', 'Copies']], q.kind, { style: { width: '160px' }, onchange: (e) => setQ('kind', e.target.value) }),
       select([['', 'Any status'], ...['queued', 'running', 'completed', 'failed', 'cancelled'].map((x) => [x, x])], q.status, { style: { width: '150px' }, onchange: (e) => setQ('status', e.target.value) })),
     box);
 });
@@ -765,12 +798,15 @@ async function srForm(existing) {
   const cron = h('input', { value: x.cron, class: 'mono' });
   const drop = h('input', { type: 'checkbox', checked: x.options?.drop !== false });
   const enabled = h('input', { type: 'checkbox', checked: x.enabled });
+  const mask = maskEditor(x.options?.mask || []);
   const m = modal(existing ? 'Edit scheduled restore' : 'New scheduled restore', h('div', { class: 'form' },
     h('div', { class: 'help' }, 'Replays the latest completed restore point (full, incremental chain, differential or snapshot) of the source onto the target — e.g. production → staging every night.'),
     field('Name', name), h('div', { class: 'form-grid' }, field('Source server', src), field('Source database', srcDb), field('Target server', tgt), field('Target database', tgtDb)),
-    field('Cron', cron), h('label', { class: 'check' }, drop, 'Drop and recreate target'), h('label', { class: 'check' }, enabled, 'Enabled')), {
+    field('Cron', cron), h('label', { class: 'check' }, drop, 'Drop and recreate target'), h('label', { class: 'check' }, enabled, 'Enabled'),
+    h('details', { open: x.options?.mask?.length ? true : null }, h('summary', 'Mask sensitive data on every refresh'), h('div', { style: { marginTop: '10px' } }, mask.el))), {
+    wide: true,
     actions: [h('button', { onclick: () => m.close() }, 'Cancel'), act('Save', async () => {
-      const b = { name: name.value, source_server_id: src.value, source_database: srcDb.value, target_server_id: tgt.value, target_database: tgtDb.value, cron: cron.value, options: { drop: drop.checked }, enabled: enabled.checked };
+      const b = { name: name.value, source_server_id: src.value, source_database: srcDb.value, target_server_id: tgt.value, target_database: tgtDb.value, cron: cron.value, options: { drop: drop.checked, mask: mask.collect() }, enabled: enabled.checked };
       if (existing) await api.patch('/api/v1/scheduled-restores/' + existing.id, b); else await api.post('/api/v1/scheduled-restores', b);
       m.close(); refresh();
     }, 'primary')],
@@ -1075,5 +1111,287 @@ route('/browser', async (_p, q) => {
       card('Tables', tables),
       h('div', { class: 'stack' }, card(null, h('div', { class: 'form' }, sql, h('div', { class: 'row' }, h('button', { class: 'primary', onclick: runQ }, icon('play'), 'Run (Ctrl+Enter)'), h('label', { class: 'check' }, write, 'Allow writes')))), out)));
 });
+
+// ---------------------------------------------------------------- restore helpers (selective, masking, checks)
+const parseNames = (v) => String(v || '').split(/[\n,]/).map((x) => x.trim()).filter(Boolean);
+const family = (t) => (t === 'mariadb' ? 'mysql' : t === 'valkey' ? 'redis' : t);
+
+/** Pick tables / collections / key patterns to restore, optionally side by side under a suffix. */
+function tablePicker(serverId, database, kind) {
+  const isKeys = kind === 'keys';
+  const ta = h('textarea', { rows: 2, placeholder: isKeys ? 'session:*, cart:*' : kind === 'collections' ? 'orders, customers' : 'orders, public.customers' });
+  const suffix = h('input', { placeholder: '_restored', style: { width: '170px' } });
+  const sugg = h('div', { class: 'checks' });
+  if (!isKeys && can('use-adminer') && serverId) {
+    api.get(`/api/v1/database-servers/${serverId}/tables?database=${encodeURIComponent(database)}`).then((list) => {
+      if (!list.length) return;
+      sugg.replaceChildren(h('span', { class: 'help' }, 'In the live database:'), ...list.slice(0, 60).map((t) => h('button', {
+        class: 'sm ghost', type: 'button', onclick: () => { const cur = parseNames(ta.value); if (!cur.includes(t)) ta.value = [...cur, t].join(', '); },
+      }, t)));
+    }).catch(() => {});
+  }
+  const el = h('div', { class: 'form' },
+    field(isKeys ? 'Key patterns' : kind === 'collections' ? 'Collections' : 'Tables', ta, isKeys ? 'Glob patterns, comma separated. Other keys are left alone.' : 'Comma separated. Everything else in the target is left alone.'),
+    sugg,
+    isKeys ? null : field('Restore next to the live data as', suffix, 'Optional suffix, e.g. _restored: orders is restored as orders_restored and the live table is untouched.'));
+  return { el, collect: () => ({ tables: parseNames(ta.value), rename_suffix: isKeys ? undefined : suffix.value.trim() || undefined }) };
+}
+
+/** Editable list of masking rules {table, column, method, value}. */
+function maskEditor(rules = []) {
+  const rows = h('div', { class: 'stack', style: { gap: '6px' } });
+  const add = (r = { table: '', column: '', method: 'email' }) => {
+    const t = h('input', { value: r.table || '', placeholder: 'table / collection', 'aria-label': 'Table', style: { width: '170px' } });
+    const c = h('input', { value: r.column || '', placeholder: 'column / field', 'aria-label': 'Column', style: { width: '150px' } });
+    const val = h('input', { value: r.value || '', placeholder: 'value', 'aria-label': 'Fixed value', style: { width: '120px', display: r.method === 'fixed' ? '' : 'none' } });
+    const m = select(Object.entries(S.meta.mask_methods), r.method, { 'aria-label': 'Method', style: { width: '240px' }, onchange: () => { val.style.display = m.value === 'fixed' ? '' : 'none'; } });
+    const row = h('div', { class: 'row' }, t, c, m, val, h('button', { class: 'sm ghost', type: 'button', 'aria-label': 'Remove rule', onclick: () => row.remove() }, '✕'));
+    row.collect = () => ({ table: t.value.trim(), column: c.value.trim(), method: m.value, ...(m.value === 'fixed' ? { value: val.value } : {}) });
+    rows.append(row);
+  };
+  rules.forEach(add);
+  const el = h('div', { class: 'stack', style: { gap: '8px' } }, rows,
+    h('div', h('button', { class: 'sm', type: 'button', onclick: () => add() }, icon('plus'), 'Add masking rule')),
+    h('div', { class: 'help' }, 'Applied right after the restore, before anyone can query the target. Hash keeps joins working; e-mail and name stay stable per original value.'));
+  return { el, collect: () => [...rows.children].map((r) => r.collect()).filter((r) => r.table && r.column) };
+}
+
+/** Editable list of drill checks. */
+function checksEditor(checks = [], engineType) {
+  const def = S.meta.db_types[engineType] || {};
+  const rows = h('div', { class: 'stack', style: { gap: '6px' } });
+  const ph = def.check === 'js' ? 'orders.countDocuments({"status": "paid"})' : def.check === 'command' ? 'DBSIZE' : 'SELECT COUNT(*) FROM orders';
+  const add = (c = { kind: 'min_tables', value: 1 }) => {
+    const kinds = Object.entries(S.meta.check_kinds).filter(([k]) => k !== 'query' || def.check);
+    const kind = select(kinds, c.kind, { 'aria-label': 'Check', style: { width: '280px' } });
+    const n = h('input', { type: 'number', min: 0, value: c.kind === 'query' ? 1 : c.value ?? 1, 'aria-label': 'N', style: { width: '90px' } });
+    const sql = h('input', { value: c.sql || '', placeholder: ph, class: 'mono', 'aria-label': 'Query', style: { width: '320px' } });
+    const op = select(S.meta.check_ops.map((o) => [o, o]), c.op || '>', { 'aria-label': 'Comparison', style: { width: '110px' } });
+    const val = h('input', { value: c.kind === 'query' ? c.value ?? '0' : '0', 'aria-label': 'Expected', style: { width: '110px' } });
+    const q = h('span', { class: 'row' }, sql, op, val);
+    const sync = () => { const isQ = kind.value === 'query'; q.style.display = isQ ? '' : 'none'; n.style.display = isQ ? 'none' : ''; val.style.display = op.value === 'nonempty' ? 'none' : ''; };
+    kind.onchange = sync; op.onchange = sync; sync();
+    const row = h('div', { class: 'row' }, kind, n, q, h('button', { class: 'sm ghost', type: 'button', 'aria-label': 'Remove check', onclick: () => row.remove() }, '✕'));
+    row.collect = () => (kind.value === 'query' ? { kind: 'query', sql: sql.value.trim(), op: op.value, value: val.value } : { kind: kind.value, value: Number(n.value) });
+    rows.append(row);
+  };
+  (checks.length ? checks : [{ kind: 'min_tables', value: 1 }, { kind: 'max_age_hours', value: 26 }]).forEach(add);
+  return {
+    el: h('div', { class: 'stack', style: { gap: '8px' } }, rows, h('div', h('button', { class: 'sm', type: 'button', onclick: () => add() }, icon('plus'), 'Add check')),
+      h('div', { class: 'help' }, def.check === 'js' ? 'MongoDB query checks use collection.countDocuments({JSON filter}) or collection.estimatedDocumentCount().' : def.check === 'command' ? 'Redis checks run one read-only command (DBSIZE, EXISTS key, HLEN key…).' : 'Query checks must be read-only; the first value of the first row is compared.')),
+    collect: () => [...rows.children].map((r) => r.collect()).filter((c) => c.kind !== 'query' || c.sql),
+  };
+}
+
+// ---------------------------------------------------------------- point-in-time restore
+function pitrTimeline(info) {
+  const now = Date.now();
+  const pts = info.restore_points.map((p) => Date.parse(p.created_at));
+  const starts = [...pts, ...info.windows.map((w) => Date.parse(w.from))];
+  if (!starts.length) return h('div', { class: 'muted small' }, 'No restore points yet.');
+  const t0 = Math.min(...starts), t1 = now, W = 700, H = 46, L = 4, R = 4;
+  const x = (t) => L + ((t - t0) / Math.max(1, t1 - t0)) * (W - L - R);
+  const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': 'Recoverable time ranges and restore points' });
+  svg.append(s('line', { class: 'baseline', x1: L, x2: W - R, y1: 18, y2: 18 }));
+  for (const w of info.windows) {
+    const a = x(Date.parse(w.from)), b = Math.max(a + 3, x(Date.parse(w.to)));
+    svg.append(s('rect', { x: a, y: 11, width: b - a, height: 14, rx: 3, fill: 'var(--series-1)' }, s('title', `Any second from ${dt(w.from)} to ${dt(w.to)}`)));
+  }
+  for (const p of info.restore_points) svg.append(s('rect', { x: x(Date.parse(p.created_at)) - 1, y: 6, width: 2, height: 24, fill: 'var(--text-2)' }, s('title', `${p.backup_type} ${dt(p.created_at)}`)));
+  svg.append(s('text', { class: 'tick', x: L, y: H - 3 }, new Date(t0).toLocaleString()), s('text', { class: 'tick', x: W - R, y: H - 3, 'text-anchor': 'end' }, 'now'));
+  return h('div', { class: 'stack', style: { gap: '4px' } },
+    h('div', { class: 'viz' }, svg),
+    h('div', { class: 'legend' }, h('span', h('i', { style: { background: 'var(--series-1)' } }), 'Any second (engine log)'), h('span', h('i', { style: { background: 'var(--text-2)', width: '3px' } }), 'Restore point')));
+}
+
+async function pitrModal(src) {
+  const servers = (await api.get('/api/v1/database-servers')).filter((x) => family(x.type) === family(src.db_type));
+  let database = src.database_name;
+  const dbIn = h('input', { value: database || '', placeholder: 'database' });
+  const infoBox = h('div', { class: 'muted small' }, 'Loading…');
+  const preview = h('div', { class: 'alert info' }, 'Pick a moment.');
+  const local = (d) => new Date(d - new Date(d).getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+  const when = h('input', { type: 'datetime-local', step: 1, value: local(Date.now() - 5 * 60000) });
+  const tgt = select(servers.map((x) => [x.id, x.name + (x.id === src.server_id ? ' (source)' : '')]), src.server_id);
+  const tdb = h('input', { value: database || '' });
+  const drop = h('input', { type: 'checkbox', checked: true });
+  const capture = h('input', { type: 'checkbox', checked: true });
+  const captureRow = h('label', { class: 'check', style: { display: 'none' } }, capture, 'Back up the newest changes first (runs an incremental, then restores)');
+  const mask = maskEditor();
+  let info = null;
+  const resolve = async () => {
+    const t = new Date(when.value);
+    if (!dbIn.value || Number.isNaN(+t)) return;
+    const r = await api.get(`/api/v1/pitr/resolve?server_id=${src.server_id}&database=${encodeURIComponent(dbIn.value)}&time=${encodeURIComponent(t.toISOString())}`).catch(() => null);
+    const newest = info ? Math.max(0, ...info.windows.map((w) => Date.parse(w.to))) : 0;
+    captureRow.style.display = info?.engine && info?.native_plan_id && +t > newest ? '' : 'none';
+    if (!r) { preview.className = 'alert warn'; preview.textContent = 'No backup is older than that moment.'; return; }
+    preview.className = r.mode === 'log' ? 'alert info' : 'alert warn';
+    preview.textContent = r.mode === 'log'
+      ? `Exact: replays ${r.snapshot.backup_type} chain up to ${dt(r.snapshot.created_at)} and stops at ${dt(r.stop_at)}.`
+      : `Closest restore point before that moment: ${r.snapshot.backup_type} from ${dt(r.snapshot.created_at)}${info?.engine ? '' : ` (${typeLabel(src.db_type)} has no engine log for exact times)`}.`
+        + (captureRow.style.display === '' ? ' Tick the box below to capture the newest changes first.' : '');
+  };
+  const load = async () => {
+    if (!dbIn.value) return;
+    info = await api.get(`/api/v1/pitr?server_id=${src.server_id}&database=${encodeURIComponent(dbIn.value)}`);
+    // Never open on a moment older than every backup: start at "now" (the newest restore point) instead.
+    const oldest = Math.min(...info.restore_points.map((x) => Date.parse(x.created_at)));
+    if (Number.isFinite(oldest) && +new Date(when.value) < oldest) when.value = local(Date.now());
+    infoBox.replaceChildren(pitrTimeline(info), info.engine ? null : h('div', { class: 'help' }, 'Exact-second recovery needs a native-strategy plan on MySQL, MariaDB, MongoDB or SQL Server. Other engines restore the closest earlier restore point.'));
+    resolve();
+  };
+  dbIn.onchange = () => { tdb.value = dbIn.value; load(); };
+  when.onchange = resolve;
+  load();
+  const m = modal('Restore to a point in time', h('div', { class: 'form' },
+    h('div', { class: 'form-grid' }, field('Database', dbIn), field('Restore the database as it was at', when, 'Your local time')),
+    infoBox, preview,
+    h('div', { class: 'form-grid' }, field('Target server', tgt), field('Target database', tdb)),
+    h('label', { class: 'check' }, drop, 'Drop and recreate the target database first'), captureRow,
+    S.meta.db_types[src.db_type]?.mask ? h('details', h('summary', 'Mask sensitive data'), h('div', { style: { marginTop: '10px' } }, mask.el)) : null,
+    h('div', { class: 'alert warn' }, 'The target database will be overwritten.')), {
+    wide: true,
+    actions: [h('button', { onclick: () => m.close() }, 'Cancel'), act('Start restore', async () => {
+      if (!(await confirmBox(`Overwrite "${tdb.value}" on ${tgt.selectedOptions[0]?.textContent}?`, { ok: 'Restore' }))) return;
+      const job = await api.post('/api/v1/pitr/restore', {
+        server_id: src.server_id, database: dbIn.value, time: new Date(when.value).toISOString(), target_server_id: tgt.value, target_database: tdb.value,
+        capture_latest: captureRow.style.display === '' && capture.checked, options: { drop: drop.checked, mask: mask.collect() },
+      });
+      m.close(); toast(job.waits_for ? 'Incremental backup queued; the restore starts when it finishes' : 'Restore queued', 'ok'); go('#/jobs/' + job.id);
+    }, 'primary')],
+  });
+}
+
+// ---------------------------------------------------------------- restore drills
+function drillResult(d) {
+  const r = d.last_result;
+  if (!r) return modal(`Drill "${d.name}"`, h('div', { class: 'muted' }, 'Not run yet.'));
+  modal(`Last run of "${d.name}"`, h('div', { class: 'stack' },
+    h('div', { class: 'row' }, badge(r.passed ? 'completed' : 'failed', r.passed ? 'passed' : 'failed'), h('span', { class: 'muted' }, `${dt(d.last_run_at)} · ${dur(r.duration_ms)}`),
+      r.restore_point ? h('a', { href: '#/backups/' + r.restore_point.id }, `${r.restore_point.backup_type} from ${dt(r.restore_point.created_at)}`) : null,
+      d.last_job_id ? h('a', { href: '#/jobs/' + d.last_job_id }, 'Log') : null),
+    table([{ label: 'Check', key: 'name' }, { label: 'Result', render: (c) => badge(c.ok ? 'completed' : 'failed', c.ok ? 'pass' : 'fail') }, { label: 'Detail', key: 'detail' }], r.checks || []),
+    r.tables?.length ? card('Restored tables', table([{ label: 'Table', key: 'name' }, { label: 'Rows', class: 'num right', render: (t) => Number(t.rows).toLocaleString() }], r.tables)) : null), { wide: true });
+}
+
+async function drillForm(existing) {
+  const servers = await api.get('/api/v1/database-servers');
+  if (!servers.length) return toast('Add a database server first', 'error');
+  const x = existing || { cron: '30 5 * * 1', enabled: true, checks: [], options: { drop_after: true } };
+  const name = h('input', { value: x.name || '' });
+  const opt = (v) => servers.map((y) => [y.id, `${y.name} (${typeLabel(y.type)})`]);
+  const src = select(opt(), x.source_server_id || servers[0].id);
+  const srcDb = h('input', { value: x.source_database || '' });
+  const tgt = select(opt(), x.target_server_id || servers[0].id);
+  const tgtDb = h('input', { value: x.target_database || '', placeholder: 'vaultbase_drill' });
+  const cron = h('input', { value: x.cron || '', class: 'mono', placeholder: 'empty = manual only' });
+  const dropAfter = h('input', { type: 'checkbox', checked: x.options?.drop_after !== false });
+  const enabled = h('input', { type: 'checkbox', checked: x.enabled });
+  const checksBox = h('div'); let checks;
+  const drawChecks = (keep) => { const type = servers.find((y) => y.id === tgt.value)?.type; checks = checksEditor(keep ?? checks?.collect() ?? x.checks, type); checksBox.replaceChildren(checks.el); };
+  tgt.onchange = () => drawChecks(); drawChecks(x.checks);
+  const mask = maskEditor(x.options?.mask || []);
+  const m = modal(existing ? 'Edit restore drill' : 'New restore drill', h('div', { class: 'form' },
+    h('div', { class: 'help' }, 'Restores the latest restore point of the source into a scratch target, runs the checks, then drops the scratch copy. A failure notifies the "Restore drill failed" channels.'),
+    field('Name', name),
+    h('div', { class: 'form-grid' }, field('Source server', src), field('Source database', srcDb), field('Scratch target server', tgt), field('Scratch target database', tgtDb, 'Overwritten and dropped on every run')),
+    field('Schedule (cron)', cron),
+    h('fieldset', h('legend', 'Checks'), checksBox),
+    h('details', h('summary', 'Mask sensitive data in the scratch copy'), h('div', { style: { marginTop: '10px' } }, mask.el)),
+    h('label', { class: 'check' }, dropAfter, 'Drop the scratch database after the checks'), h('label', { class: 'check' }, enabled, 'Schedule enabled')), {
+    wide: true,
+    actions: [h('button', { onclick: () => m.close() }, 'Cancel'), act('Save drill', async () => {
+      const b = { name: name.value, source_server_id: src.value, source_database: srcDb.value, target_server_id: tgt.value, target_database: tgtDb.value, cron: cron.value.trim(), checks: checks.collect(), options: { drop_after: dropAfter.checked, mask: mask.collect() }, enabled: enabled.checked };
+      if (existing) await api.patch('/api/v1/drills/' + existing.id, b); else await api.post('/api/v1/drills', b);
+      m.close(); toast('Drill saved', 'ok'); refresh();
+    }, 'primary')],
+  });
+}
+
+route('/drills', async () => {
+  const list = await api.get('/api/v1/drills');
+  return h('div', { class: 'stack' },
+    pageHead('Restore drills', 'Prove backups restore: restore, check, clean up — on a schedule', can('operate-restores') ? h('button', { class: 'primary', onclick: () => drillForm() }, icon('plus'), 'New drill') : null),
+    h('div', { class: 'card flush' }, table([
+      { label: 'Drill', render: (d) => h('b', d.name) },
+      { label: 'From', render: (d) => `${d.source_server_name} / ${short(d.source_database)}` },
+      { label: 'Scratch target', render: (d) => `${d.target_server_name} / ${short(d.target_database)}` },
+      { label: 'Checks', class: 'num right', render: (d) => (d.checks || []).length + 1 },
+      { label: 'Next', render: (d) => (d.cron ? (d.enabled ? h('span', { title: dt(d.next) }, ago(d.next)) : badge('queued', 'paused')) : h('span', { class: 'muted' }, 'manual')) },
+      { label: 'Last result', render: (d) => d.last_status ? h('button', { class: 'sm ghost', onclick: () => drillResult(d) }, badge(d.last_status === 'passed' ? 'completed' : 'failed', d.last_status), ' ', ago(d.last_run_at)) : h('span', { class: 'muted' }, 'never run') },
+      { label: '', class: 'right', render: (d) => can('operate-restores') ? h('div', { class: 'actions' },
+        act('Run now', async () => { const j = await api.post(`/api/v1/drills/${d.id}/run`); go('#/jobs/' + j.id); }, 'sm primary'),
+        h('button', { class: 'sm', onclick: () => drillForm(d) }, 'Edit'),
+        act('Delete', async () => { if (await confirmBox(`Delete drill "${d.name}"?`)) { await api.del('/api/v1/drills/' + d.id); refresh(); } }, 'sm danger')) : null },
+    ], list, { empty: 'No drills yet. A drill restores your latest backup into a scratch database and checks it, so you find out a backup is broken before you need it.' })));
+});
+
+// ---------------------------------------------------------------- copy backups to another volume
+async function copyModal(ids) {
+  const vols = await api.get('/api/v1/volumes');
+  if (!vols.length) return toast('Add a storage volume first', 'error');
+  const sel = select(vols.map((v) => [v.id, `${v.name} (${v.type})`]), vols[0].id);
+  const m = modal('Copy to another volume', h('div', { class: 'form' },
+    field('Destination volume', sel),
+    h('div', { class: 'help' }, `${ids.length} backup(s) selected. Incremental and differential backups bring the rest of their chain along, so every copy stays restorable. Copies already on that volume are skipped.`)), {
+    actions: [h('button', { onclick: () => m.close() }, 'Cancel'), act('Copy', async () => {
+      const job = await api.post('/api/v1/snapshots-copy', { ids, volume_id: sel.value });
+      m.close(); toast('Copy queued', 'ok'); go('#/jobs/' + job.id);
+    }, 'primary')],
+  });
+}
+
+// ---------------------------------------------------------------- storage forecast chart
+function forecastChart(f) {
+  const series = f.series || [], proj = f.projection || [];
+  if (series.length < 2) return card('Storage forecast', h('div', { class: 'empty' }, 'A forecast appears after a few days of backups.'));
+  const all = [...series.map((p) => ({ ...p, kind: 'actual' })), ...proj.map((p) => ({ ...p, kind: 'projected' }))];
+  const W = 760, H = 220, L = 56, B = 24, T = 10, plotH = H - B - T, plotW = W - L - 12;
+  const max = Math.max(1, ...all.map((p) => p.bytes));
+  const mag = 1024 ** Math.max(0, Math.floor(Math.log(max) / Math.log(1024)));
+  const step = Math.ceil(max / 4 / mag) * mag || 1, top = step * 4;
+  const xAt = (i) => L + (i / (all.length - 1)) * plotW, y = (v) => T + plotH - (v / top) * plotH;
+  const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': 'Stored bytes per day with a 30-day linear projection' });
+  for (let i = 0; i <= 4; i++) svg.append(s('line', { class: i ? 'gridline' : 'baseline', x1: L, x2: W - 12, y1: y(i * step), y2: y(i * step) }), s('text', { class: 'tick', x: L - 6, y: y(i * step) + 4, 'text-anchor': 'end' }, bytes(i * step)));
+  const path = (pts, off) => pts.map((p, i) => `${i ? 'L' : 'M'}${xAt(i + off).toFixed(1)},${y(p.bytes).toFixed(1)}`).join('');
+  svg.append(s('path', { d: path(series, 0), fill: 'none', stroke: 'var(--series-1)', 'stroke-width': 2, 'stroke-linejoin': 'round' }));
+  if (proj.length) svg.append(s('path', { d: path([series[series.length - 1], ...proj], series.length - 1), fill: 'none', stroke: 'var(--series-1)', 'stroke-width': 2, 'stroke-dasharray': '5 5' }));
+  const ticks = [0, series.length - 1, all.length - 1];
+  for (const i of ticks) svg.append(s('text', { class: 'tick', x: xAt(i), y: H - 6, 'text-anchor': i === 0 ? 'start' : i === all.length - 1 ? 'end' : 'middle' }, i === series.length - 1 ? 'today' : new Date(all[i].day + 'T00:00:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric' })));
+  const tip = h('div', { class: 'tooltip', style: { display: 'none' } });
+  const cross = s('line', { class: 'baseline', y1: T, y2: T + plotH, style: 'display:none' });
+  const dot = s('circle', { r: 4, fill: 'var(--series-1)', stroke: 'var(--surface)', 'stroke-width': 2, style: 'display:none' });
+  svg.append(cross, dot);
+  const hit = s('rect', { class: 'hit', x: L, y: T, width: plotW, height: plotH });
+  hit.addEventListener('mousemove', (e) => {
+    const rect = svg.getBoundingClientRect(), sc = rect.width / W;
+    const i = Math.max(0, Math.min(all.length - 1, Math.round(((e.clientX - rect.left) / sc - L) / plotW * (all.length - 1))));
+    const p = all[i];
+    cross.setAttribute('x1', xAt(i)); cross.setAttribute('x2', xAt(i)); cross.style.display = '';
+    dot.setAttribute('cx', xAt(i)); dot.setAttribute('cy', y(p.bytes)); dot.style.display = '';
+    tip.replaceChildren(h('b', new Date(p.day + 'T00:00:00').toLocaleDateString()), h('div', `${bytes(p.bytes)} ${p.kind === 'projected' ? 'projected' : 'stored'}`));
+    tip.style.left = xAt(i) * sc + 'px'; tip.style.top = (y(p.bytes) - 6) * sc + 'px'; tip.style.display = 'block';
+  });
+  hit.addEventListener('mouseleave', () => { tip.style.display = 'none'; cross.style.display = 'none'; dot.style.display = 'none'; });
+  svg.append(hit);
+  const wrap = h('div', { class: 'viz' }, svg, tip);
+  const tableView = table([{ label: 'Day', key: 'day' }, { label: 'Stored', class: 'num right', render: (r) => bytes(r.bytes) }, { label: '', render: (r) => (r.kind === 'projected' ? h('span', { class: 'muted' }, 'projected') : '') }], [...all].reverse());
+  tableView.style.display = 'none';
+  const toggle = h('button', { class: 'sm ghost', onclick: () => { const show = tableView.style.display === 'none'; tableView.style.display = show ? '' : 'none'; wrap.style.display = show ? 'none' : ''; toggle.textContent = show ? 'Chart view' : 'Table view'; } }, 'Table view');
+  const growth = f.growth_per_day;
+  const vols = (f.volumes || []).filter((v) => v.used || v.limit);
+  return card('Storage forecast', h('div', { class: 'stack', style: { gap: '8px' } },
+    h('div', { class: 'row small' }, h('span', h('b', growth == null ? '–' : (growth >= 0 ? '+' : '−') + bytes(Math.abs(growth)) + ' per day')), h('span', { class: 'muted' }, f.estimated ? 'estimated from existing backups until daily samples build up' : 'linear trend over the last 30 days'),
+      h('span', { class: 'grow' }), h('div', { class: 'legend' }, h('span', h('i', { style: { background: 'var(--series-1)' } }), 'Stored'), h('span', h('i', { style: { background: 'repeating-linear-gradient(90deg, var(--series-1) 0 4px, transparent 4px 7px)' } }), 'Projected'))),
+    wrap, tableView,
+    vols.length ? table([
+      { label: 'Volume', render: (v) => h('span', v.name, ' ', h('span', { class: 'muted small' }, v.type)) },
+      { label: 'Used', class: 'num right', render: (v) => h('div', { class: 'row', style: { justifyContent: 'flex-end' } }, v.limit ? h('div', { class: 'meter', 'aria-hidden': 'true' }, h('span', { style: { width: Math.min(100, (v.used / v.limit) * 100) + '%' } })) : null, bytes(v.used), v.limit ? h('span', { class: 'muted' }, ' / ' + bytes(v.limit)) : null) },
+      { label: 'Growth / day', class: 'num right', render: (v) => (v.growth_per_day == null ? '–' : bytes(v.growth_per_day)) },
+      { label: 'Full in', class: 'num right', render: (v) => (v.days_to_full == null ? h('span', { class: 'muted' }, v.limit ? 'not growing' : 'no limit') : h('b', { style: { color: v.days_to_full < 14 ? 'var(--crit-text)' : '' } }, v.days_to_full + ' days')) },
+    ], vols) : null), toggle);
+}
+
 
 render();

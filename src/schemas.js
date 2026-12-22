@@ -43,7 +43,7 @@ export const DB_TYPES = {
       f('datadir', 'Local data directory (physical snapshots)', 'text', { option: true, help: 'Only when the worker/agent runs on the DB host: enables xtrabackup physical snapshots.' })],
     native: ['incremental', 'differential'], nativeNote: 'Binary log replay (requires log_bin and REPLICATION CLIENT/SLAVE privileges).',
     snapshot: 'xtrabackup (physical, needs datadir) or instance-wide consistent dump with binlog coordinates.',
-    restore: true, browse: true, excludeTables: true,
+    restore: true, browse: true, excludeTables: true, pitr: 'binlog', selective: 'tables', mask: true, check: 'sql',
   },
   mariadb: {
     label: 'MariaDB', defaultPort: 3306, fields: [...net(3306, 'root'),
@@ -51,7 +51,7 @@ export const DB_TYPES = {
       f('datadir', 'Local data directory (physical snapshots)', 'text', { option: true, help: 'Enables mariadb-backup physical snapshots when the worker/agent runs on the DB host.' })],
     native: ['incremental', 'differential'], nativeNote: 'Binary log replay (requires log_bin).',
     snapshot: 'mariadb-backup (physical, needs datadir) or instance-wide consistent dump.',
-    restore: true, browse: true, excludeTables: true,
+    restore: true, browse: true, excludeTables: true, pitr: 'binlog', selective: 'tables', mask: true, check: 'sql',
   },
   postgres: {
     label: 'PostgreSQL', defaultPort: 5432, fields: [...net(5432, 'postgres'),
@@ -59,7 +59,7 @@ export const DB_TYPES = {
       f('maintenance_db', 'Maintenance database', 'text', { option: true, default: 'postgres' })],
     native: ['incremental', 'differential'], nativeNote: 'Cluster-level pg_basebackup --incremental (PostgreSQL 17+, summarize_wal=on, REPLICATION role). Restored with pg_combinebackup into a data directory.',
     snapshot: 'pg_basebackup physical cluster image (tar).',
-    restore: true, browse: true, excludeTables: true,
+    restore: true, browse: true, excludeTables: true, pitr: false, selective: 'tables', mask: true, check: 'sql',
   },
   mssql: {
     label: 'SQL Server', defaultPort: 1433, fields: [...net(1433, 'sa'),
@@ -68,7 +68,7 @@ export const DB_TYPES = {
       f('native_share_local_path', 'Native backup share — same folder as seen by Vaultbase', 'text', { option: true, placeholder: '/mnt/mssql-backup' })],
     native: ['incremental', 'differential'], nativeNote: 'BACKUP DATABASE … WITH DIFFERENTIAL and BACKUP LOG (FULL recovery model) through a shared folder.',
     snapshot: 'BACKUP DATABASE … WITH COPY_ONLY (via share) or sqlpackage .bacpac export.',
-    restore: true, browse: false,
+    restore: true, browse: false, pitr: 'log', selective: false, mask: true, check: 'sql',
   },
   mongodb: {
     label: 'MongoDB', defaultPort: 27017, fields: [...net(27017, ''),
@@ -77,19 +77,19 @@ export const DB_TYPES = {
       f('uri', 'Connection URI (overrides host/port)', 'password', { secret: true, placeholder: 'mongodb+srv://…' })],
     native: ['incremental', 'differential'], nativeNote: 'Oplog slices (replica set required), replayed with mongorestore --oplogReplay.',
     snapshot: 'mongodump --oplog of the whole instance (point-in-time consistent).',
-    restore: true, browse: false,
+    restore: true, browse: false, pitr: 'oplog', selective: 'collections', mask: true, check: 'js',
   },
   sqlite: {
     label: 'SQLite', defaultPort: null, fields: [
       f('paths', 'Database file paths', 'list', { option: true, required: true, placeholder: '/data/app.db', help: 'One per line. Each path is a "database".' })],
     native: [], snapshot: 'VACUUM INTO (compacted, consistent image).',
-    restore: true, browse: true, noNetwork: true,
+    restore: true, browse: true, noNetwork: true, pitr: false, selective: 'tables', mask: true, check: 'sql',
   },
   firebird: {
     label: 'Firebird', defaultPort: 3050, fields: [...net(3050, 'SYSDBA'),
       f('paths', 'Database paths / aliases', 'list', { option: true, required: true, placeholder: '/firebird/data/app.fdb' })],
     native: [], snapshot: 'gbak in a snapshot transaction (-g), pinned.',
-    restore: true, browse: false,
+    restore: true, browse: false, pitr: false, selective: false, mask: false, check: false,
   },
   redis: {
     label: 'Redis', defaultPort: 6379, fields: [...net(6379, ''),
@@ -97,7 +97,7 @@ export const DB_TYPES = {
       f('format', 'Backup format', 'select', { option: true, options: ['rdb', 'logical'], default: 'rdb', help: 'rdb = redis-cli --rdb (download only). logical = DUMP/RESTORE stream (restorable from the UI).' }),
       f('tls', 'Use TLS', 'bool', { option: true })],
     native: [], snapshot: 'RDB snapshot (redis-cli --rdb).',
-    restore: 'logical', browse: false,
+    restore: 'logical', browse: false, pitr: false, selective: 'keys', mask: false, check: 'command',
   },
   valkey: {
     label: 'Valkey', defaultPort: 6379, fields: [...net(6379, ''),
@@ -105,7 +105,7 @@ export const DB_TYPES = {
       f('format', 'Backup format', 'select', { option: true, options: ['rdb', 'logical'], default: 'rdb' }),
       f('tls', 'Use TLS', 'bool', { option: true })],
     native: [], snapshot: 'RDB snapshot (valkey-cli/redis-cli --rdb).',
-    restore: 'logical', browse: false,
+    restore: 'logical', browse: false, pitr: false, selective: 'keys', mask: false, check: 'command',
   },
 };
 
@@ -124,6 +124,8 @@ export const VOLUME_TYPES = {
       f('role_arn', 'IAM role ARN', 'text', { advanced: true }),
       f('role_session_name', 'Role session name', 'text', { advanced: true, default: 'vaultbase' }),
       f('sts_endpoint', 'STS endpoint', 'text', { advanced: true }),
+      f('object_lock_mode', 'Object Lock (immutable backups)', 'select', { advanced: true, options: ['', 'GOVERNANCE', 'COMPLIANCE'], default: '', help: 'Needs a bucket created with Object Lock enabled. COMPLIANCE cannot be shortened or removed by anyone, including the root account.' }),
+      f('object_lock_days', 'Keep immutable for (days)', 'number', { advanced: true, default: 30 }),
     ],
   },
   sftp: {
@@ -170,6 +172,16 @@ export const VOLUME_TYPES = {
 export const NOTIFY_EVENTS = {
   backup_failed: 'Backup failed', restore_failed: 'Restore failed', files_missing: 'Snapshot files missing',
   backup_succeeded: 'Backup succeeded', restore_succeeded: 'Restore succeeded', agent_offline: 'Agent offline',
+  drill_failed: 'Restore drill failed', drill_succeeded: 'Restore drill passed', replication_failed: 'Copy to replica volume failed',
+};
+
+/** Masking methods for restores into non-production targets. */
+export const MASK_METHODS = {
+  email: 'Fake e-mail (stable per value)', name: 'Fake name (stable per value)', hash: 'SHA-256 hash (keeps joins working)',
+  redact: 'Replace with "REDACTED"', null: 'Set to NULL', fixed: 'Fixed value',
+};
+export const CHECK_KINDS = {
+  min_tables: 'At least N tables/collections restored', query: 'Query result matches', max_age_hours: 'Restore point is at most N hours old',
 };
 
 export const NOTIFY_TYPES = {
@@ -212,3 +224,7 @@ export function validateRequired(fields, config, secret) {
     if (v === undefined || v === null || v === '' || (Array.isArray(v) && !v.length)) throw Object.assign(new Error(`${fd.label} is required`), { status: 422 });
   }
 }
+
+// Upload speed limit, offered on every volume type that streams uploads itself.
+const LIMIT = f('bandwidth_limit_mbps', 'Upload speed limit (Mbit/s)', 'number', { advanced: true, help: 'Empty or 0 = unlimited. Useful for off-site links.' });
+for (const k of ['local', 's3', 'sftp', 'ftp', 'azure', 'gdrive']) VOLUME_TYPES[k].fields.push(LIMIT);

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { run, requireTool, formatCommand } from '../proc.js';
 import { splitFlags, pipeFileInto, rmrf } from './common.js';
 import { ulid } from '../crypto.js';
+import { maskSql } from '../backup/filters.js';
 
 const server = (conn) => `${conn.host},${conn.port || 1433}`;
 const qn = (s) => '[' + String(s).replace(/]/g, ']]') + ']';
@@ -41,10 +42,13 @@ async function nativeBackup(conn, db, kind, out, ctx) {
     if (/SIMPLE/i.test(rm.stdout)) throw new Error(`Database ${db} uses the SIMPLE recovery model: log (incremental) backups need FULL or BULK_LOGGED. Use differential or the delta strategy.`);
   }
   const stmt = `${kind === 'log' ? 'BACKUP LOG' : 'BACKUP DATABASE'} ${qn(db)} TO DISK = ${qs(sh.server(name))} WITH ${opts.join(', ')}`;
+  const startedAt = Date.now();
   await sqlcmd(conn, ctx, stmt + ', COMPRESSION').catch(() => { ctx.log('info', 'Backup compression unsupported by this edition, retrying without'); return sqlcmd(conn, ctx, stmt); });
   const local = sh.local(name);
   try { await pipeFileInto(local, out); } finally { rmrf(local); }
-  return { format: 'mssql-native', kind, ext: kind === 'log' ? '.trn' : '.bak' };
+  // A log backup holds everything committed before it started; a full/differential restores to its end.
+  const at = kind === 'log' ? startedAt : Date.now();
+  return { format: 'mssql-native', kind, ext: kind === 'log' ? '.trn' : '.bak', pitr_to: at, ...(kind === 'log' ? {} : { pitr_from: at }) };
 }
 
 async function nativeRestore(conn, db, items, ctx, opts) {
@@ -59,10 +63,22 @@ async function nativeRestore(conn, db, items, ctx, opts) {
       const files = fl.stdout.split('\n').map((l) => l.split('|')).filter((c) => c.length > 3 && c[0].trim());
       move = files.map((c, i) => `, MOVE ${qs(c[0].trim())} TO ${qs((c[2].trim() === 'L' ? logDir : dataDir) + db + (c[2].trim() === 'L' ? `_log${i}.ldf` : `_${i}.mdf`))}`).join('');
     }
+    let stopAt = '';
+    if (opts.stop_at) {
+      const last = staged[staged.length - 1];
+      if (last.meta?.kind !== 'log') ctx.log('warn', 'Point-in-time stop ignored: the chain does not end with a log backup');
+      else {
+        // STOPAT is read in the server's local time.
+        const off = Number((await sqlcmd(conn, ctx, 'SELECT DATEDIFF(minute, SYSUTCDATETIME(), SYSDATETIME())')).stdout.trim()) || 0;
+        stopAt = new Date(Number(opts.stop_at) + off * 60000).toISOString().replace('Z', '').slice(0, 23);
+        ctx.log('info', `Point-in-time stop at ${new Date(Number(opts.stop_at)).toISOString()} (server time ${stopAt})`);
+      }
+    }
     await sqlcmd(conn, ctx, `IF DB_ID(${qs(db)}) IS NOT NULL ALTER DATABASE ${qn(db)} SET SINGLE_USER WITH ROLLBACK IMMEDIATE`).catch(() => {});
     for (const [i, it] of staged.entries()) {
       const isLog = it.meta?.kind === 'log';
-      const stmt = `${isLog ? 'RESTORE LOG' : 'RESTORE DATABASE'} ${qn(db)} FROM DISK = ${qs(sh.server(it.name))} WITH NORECOVERY${i === 0 ? ', REPLACE' + move : ''}`;
+      const stop = stopAt && i === staged.length - 1 ? `, STOPAT = ${qs(stopAt)}` : '';
+      const stmt = `${isLog ? 'RESTORE LOG' : 'RESTORE DATABASE'} ${qn(db)} FROM DISK = ${qs(sh.server(it.name))} WITH NORECOVERY${i === 0 ? ', REPLACE' + move : ''}${stop}`;
       ctx.log('info', `Applying ${it.backup_type} (${isLog ? 'log' : it.meta?.kind || 'full'})`);
       await sqlcmd(conn, ctx, stmt);
     }
@@ -79,6 +95,25 @@ export default {
   async listDatabases(conn, ctx) {
     const r = await sqlcmd(conn, ctx, "SELECT name FROM sys.databases WHERE database_id > 4 AND state_desc = 'ONLINE' ORDER BY name");
     return r.stdout.split('\n').map((s) => s.trim()).filter(Boolean);
+  },
+  async listTables(conn, db, ctx) {
+    const r = await sqlcmd(conn, ctx, "SELECT s.name + '.' + t.name FROM sys.tables t JOIN sys.schemas s ON s.schema_id = t.schema_id ORDER BY 1", db);
+    return r.stdout.split('\n').map((x) => x.trim()).filter(Boolean);
+  },
+  async query(conn, db, statement, ctx) {
+    const r = await sqlcmd(conn, ctx, statement, db);
+    return { columns: [], rows: r.stdout.split('\n').map((l) => l.trimEnd()).filter(Boolean).map((l) => l.split('|')) };
+  },
+  async exec(conn, db, statement, ctx) { await sqlcmd(conn, ctx, statement, db); },
+  async rowCounts(conn, db, ctx) {
+    const r = await sqlcmd(conn, ctx, "SELECT s.name + '.' + t.name, SUM(p.rows) FROM sys.tables t JOIN sys.schemas s ON s.schema_id = t.schema_id JOIN sys.partitions p ON p.object_id = t.object_id AND p.index_id IN (0, 1) GROUP BY s.name, t.name ORDER BY 1", db);
+    return r.stdout.split('\n').filter((l) => l.includes('|')).map((l) => { const [name, n] = l.split('|'); return { name: name.trim(), rows: Number(n) }; });
+  },
+  async dropDatabase(conn, db, ctx) {
+    await sqlcmd(conn, ctx, `IF DB_ID(${qs(db)}) IS NOT NULL BEGIN ALTER DATABASE ${qn(db)} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE ${qn(db)}; END`);
+  },
+  async mask(conn, db, rules, ctx) {
+    for (const r of rules) { ctx.log('info', `Masking ${r.table}.${r.column} (${r.method})`); await sqlcmd(conn, ctx, maskSql('mssql', r), db); }
   },
   ext: () => '.dacpac',
   async preview(conn, db, opts) { return formatCommand('sqlpackage', sqlpackageArgs(conn, 'Extract', db, '<tmp>.dacpac', opts), [conn.password]); },
@@ -106,6 +141,7 @@ export default {
   },
   native: {
     requiresShare: true,
+    pitr: true,
     full: (conn, db, out, ctx) => nativeBackup(conn, db, 'full', out, ctx),
     increment: (conn, db, { kind }, out, ctx) => nativeBackup(conn, db, kind === 'differential' ? 'differential' : 'log', out, ctx),
     restoreChain: (conn, db, items, ctx, opts) => nativeRestore(conn, db, items, ctx, opts),

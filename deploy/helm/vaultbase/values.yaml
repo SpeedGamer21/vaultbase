@@ -1,0 +1,78 @@
+image:
+  repository: ghcr.io/speedgamer21/vaultbase
+  tag: ""            # defaults to the chart appVersion
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Public URL of the web UI (links in emails, OAuth callbacks, presigned downloads).
+appUrl: http://vaultbase.local
+
+# APP_KEY encrypts stored credentials and backups. Leave empty to generate one on first install
+# (it is kept across upgrades). Losing it makes encrypted backups unreadable: back the Secret up.
+appKey: ""
+# Or use a Secret you manage, with the keys APP_KEY and (optionally) METRICS_TOKEN.
+existingSecret: ""
+# Bearer token for GET /metrics (Prometheus). Empty = only API tokens can read metrics.
+metricsToken: ""
+
+# Extra environment: MAIL_*, OAUTH_*, APP_DISPLAY_TIMEZONE, BACKUP_VERIFY_FILES_CRON, …
+env: {}
+envFrom: []
+
+persistence:
+  # SQLite metadata database and temp space for backups in flight.
+  enabled: true
+  size: 10Gi
+  storageClass: ""
+  accessModes: [ReadWriteOnce]
+  existingClaim: ""
+
+# Optional second volume mounted at /backups, to use as a "Local" backup volume.
+backups:
+  enabled: false
+  size: 100Gi
+  storageClass: ""
+  existingClaim: ""
+
+service:
+  type: ClusterIP
+  port: 2226
+
+ingress:
+  enabled: false
+  className: ""
+  host: ""
+  annotations: {}
+  tls: []            # - secretName: vaultbase-tls
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}    # e.g. eks.amazonaws.com/role-arn for S3 volumes through IRSA
+
+serviceMonitor:
+  enabled: false     # needs the Prometheus Operator CRDs and metricsToken
+  interval: 60s
+
+resources: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podAnnotations: {}
+podSecurityContext:
+  fsGroup: 1000
+securityContext:
+  runAsUser: 1000
+  runAsGroup: 1000
+  runAsNonRoot: true
+  allowPrivilegeEscalation: false
+
+# A remote agent runs backups close to databases the server cannot reach. Create the agent in the
+# UI (Agents → New), then set its token here, usually in a cluster other than the server's.
+agent:
+  enabled: false
+  serverUrl: ""      # defaults to appUrl
+  token: ""
+  existingSecret: "" # key VAULTBASE_AGENT_TOKEN
+  replicas: 1
+  resources: {}

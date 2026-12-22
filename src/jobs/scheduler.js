@@ -1,7 +1,7 @@
 import { Cron } from 'croner';
 import { config } from '../config.js';
 import { repo, q, now } from '../db.js';
-import { enqueueBackup, enqueueRestore, enqueueSystem, events, jobLog, failJob } from './service.js';
+import { enqueueBackup, enqueueRestore, enqueueSystem, events, jobLog, failJob, enqueueDrill, sampleUsage } from './service.js';
 import { notify } from '../notify.js';
 
 let crons = [];
@@ -42,6 +42,13 @@ function runScheduledRestore(id) {
   catch (e) { console.error(`[scheduler] restore ${sr.name}: ${e.message}`); }
 }
 
+function runDrill(id) {
+  const d = repo.get('drills', id);
+  if (!d?.enabled) return;
+  try { enqueueDrill(d, { trigger: 'schedule' }); events.emit('enqueue'); }
+  catch (e) { console.error(`[scheduler] drill ${d.name}: ${e.message}`); }
+}
+
 function checkStaleAgentJobs() {
   const cutoff = new Date(Date.now() - config.backup.agentStaleMinutes * 60000).toISOString();
   for (const j of repo.query('jobs', "SELECT * FROM jobs WHERE status = 'running' AND agent_id IS NOT NULL AND heartbeat_at < ?", cutoff)) {
@@ -79,6 +86,11 @@ export function reloadSchedules() {
     try { crons.push(new Cron(sr.cron, { ...opts, name: `restore:${sr.id}` }, () => runScheduledRestore(sr.id))); }
     catch (e) { console.error(`[scheduler] bad cron on scheduled restore ${sr.name}: ${e.message}`); }
   }
+  for (const d of repo.all('drills', { enabled: 1 })) {
+    if (!d.cron) continue;
+    try { crons.push(new Cron(d.cron, { ...opts, name: `drill:${d.id}` }, () => runDrill(d.id))); }
+    catch (e) { console.error(`[scheduler] bad cron on drill ${d.name}: ${e.message}`); }
+  }
   if (config.backup.verifyFiles) {
     crons.push(new Cron(config.backup.verifyCron, opts, () => {
       for (const o of repo.all('organizations')) enqueueSystem('verify_files', o.id, {}, 'Verify backup files');
@@ -88,11 +100,13 @@ export function reloadSchedules() {
   crons.push(new Cron('17 * * * *', opts, () => {
     for (const o of repo.all('organizations')) enqueueSystem('retention', o.id, {}, 'Apply retention policies');
     q.run('DELETE FROM sessions WHERE expires_at < ?', now());
+    try { sampleUsage(); } catch (e) { console.error('[scheduler] usage sample:', e.message); }
     q.run("DELETE FROM job_logs WHERE job_id IN (SELECT id FROM jobs WHERE kind IN ('retention','verify_files') AND finished_at < ?)", new Date(Date.now() - 7 * 86400000).toISOString());
     q.run("DELETE FROM jobs WHERE kind IN ('retention','verify_files') AND finished_at < ?", new Date(Date.now() - 7 * 86400000).toISOString());
     events.emit('enqueue');
   }));
   crons.push(new Cron('* * * * *', opts, checkStaleAgentJobs));
+  try { sampleUsage(); } catch (e) { console.error('[scheduler] usage sample:', e.message); }
 }
 
 export const stopSchedules = () => { for (const c of crons) c.stop(); crons = []; };

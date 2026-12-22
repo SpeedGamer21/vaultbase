@@ -37,4 +37,7 @@ export default {
     return { ...(await this.dump(conn, db, out, ctx, opts)), ext: '.fbk' };
   },
   async restoreSnapshot(conn, db, file, ctx, opts) { return this.restore(conn, db, file, ctx, opts); },
+  async dropDatabase(conn, db, ctx) {
+    await isqlRun(conn, db, 'DROP DATABASE;', ctx).catch((e) => ctx.log('warn', `Could not drop ${db}: ${e.message}`));
+  },
 };
