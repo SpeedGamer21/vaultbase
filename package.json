@@ -11,7 +11,7 @@
     "start": "node --disable-warning=ExperimentalWarning src/server.js",
     "agent": "node --disable-warning=ExperimentalWarning src/agent.js",
     "cli": "node --disable-warning=ExperimentalWarning src/cli.js",
-    "test": "node --disable-warning=ExperimentalWarning --test test/"
+    "test": "node --disable-warning=ExperimentalWarning --test \"test/**/*.test.js\""
   },
   "license": "MIT",
   "dependencies": {
