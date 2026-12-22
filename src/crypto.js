@@ -41,7 +41,7 @@ export function hashPassword(pw) {
   return `scrypt$${salt.toString('base64')}$${hash.toString('base64')}`;
 }
 export function verifyPassword(pw, stored) {
-  if (!stored || !pw) return false;
+  if (!stored || typeof pw !== 'string' || !pw) return false;
   const [alg, s, h] = stored.split('$');
   if (alg !== 'scrypt') return false;
   const hash = crypto.scryptSync(pw, Buffer.from(s, 'base64'), 64, { N: 16384, r: 8, p: 1 });

@@ -428,3 +428,109 @@ test('an immutable backup keeps its chain through deletes and retention', async 
   const target = path.join(root, 'from-immutable.db');
   assert.equal((await restoreJob(inc.id, { target_server_id: serverId, target_database: target })).status, 'completed', 'the immutable incremental still restores');
 });
+
+test('malformed request bodies are refused with 4xx, never a crash', async () => {
+  const snap = (await api('GET', '/api/v1/snapshots?per_page=1')).data.data[0];
+  const drill = { name: 'bad', source_server_id: serverId, source_database: dbFile, target_server_id: serverId, target_database: path.join(root, 'bad.db') };
+  const cases = [
+    ['POST', '/api/v1/drills', { ...drill, checks: 'abc' }],
+    ['POST', '/api/v1/drills', { ...drill, checks: [null] }],
+    ['POST', '/api/v1/drills', { ...drill, options: { mask: 'x' } }],
+    ['POST', '/api/v1/drills', { ...drill, options: { mask: [null] } }],
+    ['POST', '/api/v1/drills', { ...drill, target_database: { a: 1 } }],
+    ['POST', `/api/v1/snapshots/${snap.id}/restore`, { options: 'abc' }],
+    ['POST', `/api/v1/snapshots/${snap.id}/restore`, { options: { tables: 5 } }],
+    ['POST', '/api/v1/pitr/restore', { server_id: serverId, database: {}, time: new Date().toISOString() }],
+    ['POST', '/api/v1/pitr/restore', { server_id: serverId, database: dbFile, time: new Date().toISOString(), options: { mask: 'x' } }],
+    ['POST', '/api/v1/snapshots-copy', { ids: 'abc', volume_id: volumeId }],
+    ['POST', '/api/v1/snapshots/bulk-delete', { ids: { a: 1 } }],
+    ['POST', '/api/v1/backup-plans', { server_id: serverId, databases: 'x', volume_ids: [volumeId] }],
+    ['POST', '/api/v1/backup-plans', { server_id: serverId, databases: [dbFile], volume_ids: [volumeId], schedules: [null] }],
+    ['POST', '/api/v1/backup-plans', { server_id: serverId, databases: [dbFile], volume_ids: [volumeId], schedules: [{ type: 'constructor', cron: '0 1 * * *' }] }],
+    ['POST', '/api/v1/backup-plans', { server_id: serverId, databases: [dbFile], volume_ids: [volumeId], compression: 'toString' }],
+    ['POST', '/api/v1/database-servers', { name: 'x', type: 'constructor' }],
+    ['POST', '/api/v1/users', { email: 'x@example.com', role_id: { a: 1 } }],
+    ['POST', '/api/v1/users', { email: 'not-an-email' }],
+    ['POST', '/api/v1/roles', { name: 'r', abilities: 'x' }],
+    ['POST', '/api/v1/profile/password', { current_password: 5, password: null }],
+    ['GET', '/api/v1/pitr/resolve?server_id[a]=1&time=2020-01-01'],
+  ];
+  for (const [m, u, b] of cases) {
+    const r = await api(m, u, b);
+    assert.ok(r.status >= 400 && r.status < 500, `${m} ${u} ${JSON.stringify(b)} -> ${r.status} ${JSON.stringify(r.data)}`);
+  }
+});
+
+test('a missing id never matches an arbitrary row', async () => {
+  // repo.get(table, undefined) used to drop the condition and return the first row of the table
+  const call = async (name, args) => {
+    const r = await api('POST', '/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });
+    return r.data.result;
+  };
+  const drills = (await api('GET', '/api/v1/drills')).data;
+  assert.ok(drills.length, 'a drill exists');
+  const r = await call('run_drill', {});
+  assert.equal(r.isError, true);
+  assert.match(r.content[0].text, /not found/i);
+  assert.equal((await call('restore_backup', {})).isError, true);
+  assert.equal((await call('run_backup', {})).isError, true);
+  assert.equal((await api('POST', '/api/v1/pitr/restore', { database: dbFile, time: new Date().toISOString() })).status, 404);
+  // a user added without a role gets the documented default (member), not whichever role was created first
+  const u = await api('POST', '/api/v1/users', { email: 'norole@example.com', name: 'No Role', password: 'supersecret3' });
+  assert.equal(u.status, 201, JSON.stringify(u.data));
+  const listed = (await api('GET', '/api/v1/users')).data.find((x) => x.email === 'norole@example.com');
+  assert.equal(listed.role, 'member');
+});
+
+test('a partial PATCH keeps the fields it leaves out', async () => {
+  const before = (await api('GET', `/api/v1/database-servers/${serverId}`)).data;
+  const p = await api('PATCH', `/api/v1/database-servers/${serverId}`, { name: 'Renamed SQLite' });
+  assert.equal(p.status, 200, JSON.stringify(p.data));
+  assert.equal(p.data.name, 'Renamed SQLite');
+  assert.deepEqual(p.data.options, before.options);
+  // the volume holds backups, so its path may not change: renaming alone must still work
+  const v = await api('PATCH', `/api/v1/volumes/${volumeId}`, { name: 'Renamed volume' });
+  assert.equal(v.status, 200, JSON.stringify(v.data));
+  assert.equal(v.data.config.path, volDir);
+  const ch = await api('POST', '/api/v1/notification-channels', { name: 'hook', type: 'webhook', url: 'http://127.0.0.1:9/x', events: ['backup_failed'] });
+  assert.equal(ch.status, 201, JSON.stringify(ch.data));
+  const ch2 = await api('PATCH', `/api/v1/notification-channels/${ch.data.id}`, { enabled: false });
+  assert.equal(ch2.status, 200, JSON.stringify(ch2.data));
+  assert.equal(ch2.data.config.url, 'http://127.0.0.1:9/x');
+  assert.equal(ch2.data.enabled, false);
+});
+
+test('only a super admin can change hook scripts', async () => {
+  const roles = (await api('GET', '/api/v1/roles')).data;
+  const admin = roles.find((r) => r.name === 'admin');
+  assert.equal((await api('POST', '/api/v1/users', { email: 'orgadmin@example.com', name: 'Org Admin', password: 'supersecret4', role_id: admin.id })).status, 201);
+  let c2 = '';
+  const api2 = async (method, url, body) => {
+    const r = await fetch(BASE + url, { method, headers: { 'content-type': 'application/json', 'x-vaultbase': '1', cookie: c2 }, body: body ? JSON.stringify(body) : undefined });
+    for (const c of r.headers.getSetCookie?.() || []) if (c.startsWith('vb_session=')) c2 = c.split(';')[0];
+    return { status: r.status, data: await r.json().catch(() => null) };
+  };
+  assert.equal((await api2('POST', '/api/auth/login', { email: 'orgadmin@example.com', password: 'supersecret4' })).status, 200);
+  assert.equal((await api2('PUT', '/api/v1/settings', { pre_backup_hook: 'echo pwned' })).status, 403);
+  const cur = (await api2('GET', '/api/v1/settings')).data;
+  // other settings stay editable, and sending the hooks back unchanged is fine
+  const ok = await api2('PUT', '/api/v1/settings', { ...cur, notify_on_success: true });
+  assert.equal(ok.status, 200, JSON.stringify(ok.data));
+  assert.equal((await api('PUT', '/api/v1/settings', { pre_backup_hook: '' })).status, 200, 'the super admin can');
+  assert.equal((await api('PUT', '/api/v1/settings', { notify_on_success: false })).status, 200);
+});
+
+test('a server reached through an agent cannot back up to a local volume', async () => {
+  const ag = await api('POST', '/api/v1/agents', { name: 'edge' });
+  assert.equal(ag.status, 201);
+  const srv = await api('POST', '/api/v1/database-servers', { name: 'Edge', type: 'sqlite', paths: [dbFile], agent_id: ag.data.id });
+  assert.equal(srv.status, 201, JSON.stringify(srv.data));
+  const plan = await api('POST', '/api/v1/backup-plans', { server_id: srv.data.id, databases: [dbFile], volume_ids: [volumeId] });
+  assert.equal(plan.status, 422);
+  assert.match(plan.data.error, /agent/);
+  // binding an agent to a server whose plan writes to a local volume is refused too
+  const bind = await api('PATCH', `/api/v1/database-servers/${serverId}`, { agent_id: ag.data.id });
+  assert.equal(bind.status, 422);
+  assert.match(bind.data.error, /local volume/);
+  assert.equal((await api('DELETE', `/api/v1/database-servers/${srv.data.id}`)).status, 204);
+});

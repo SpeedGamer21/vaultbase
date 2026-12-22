@@ -14,7 +14,7 @@ import {
 import { CHECK_OPS } from '../backup/filters.js';
 import { COMPRESSION_LEVELS } from '../backup/artifact.js';
 import { which } from '../proc.js';
-import { docRouter, httpError, serializeUser, page } from './util.js';
+import { docRouter, httpError, serializeUser, page, list, text } from './util.js';
 
 const loginAttempts = new Map();
 function throttle(key) {
@@ -22,7 +22,16 @@ function throttle(key) {
   if (e.until > Date.now()) throw httpError(429, 'Too many attempts, try again in a minute');
   return { fail() { e.n++; if (e.n >= 5) { e.until = Date.now() + 60000; e.n = 0; } loginAttempts.set(key, e); }, ok() { loginAttempts.delete(key); } };
 }
-const validPassword = (pw) => { if (!pw || String(pw).length < 8) throw httpError(422, 'Password must be at least 8 characters'); };
+const validPassword = (pw) => {
+  if (typeof pw !== 'string' || pw.length < 8) throw httpError(422, 'Password must be at least 8 characters');
+  if (pw.length > 1024) throw httpError(422, 'Password is too long');
+};
+const validEmail = (v) => {
+  const e = typeof v === 'string' ? v.trim() : '';
+  if (!e) throw httpError(422, 'Email is required');
+  if (e.length > 254 || !/^[^\s@]+@[^\s@]+$/.test(e)) throw httpError(422, 'That is not a valid email address');
+  return e;
+};
 
 function statePayload(req) {
   const setup = repo.count('users') === 0;
@@ -42,8 +51,8 @@ export function publicAuthRoutes() {
   r.get('/state', (req, res) => res.json(statePayload(req)));
   r.post('/setup', (req, res) => {
     if (repo.count('users') > 0) throw httpError(409, 'Already set up');
-    const { name, email, password, org_name } = req.body;
-    if (!email) throw httpError(422, 'Email is required');
+    const { name, password, org_name } = req.body;
+    const email = validEmail(req.body.email);
     validPassword(password);
     const user = tx(() => {
       const org = repo.insert('organizations', { name: org_name || 'Default' });
@@ -129,8 +138,9 @@ export function accountRoutes(docs) {
   p.get('/', { summary: 'Current user' }, (req, res) => res.json(serializeUser(req.user)));
   p.patch('/', { summary: 'Update name/email' }, (req, res) => {
     const patch = {};
-    if (req.body.name) patch.name = req.body.name;
-    if (req.body.email && req.body.email !== req.user.email) {
+    if (req.body.name) patch.name = text(req.body.name, 'Name', 200);
+    if (req.body.email) req.body.email = validEmail(req.body.email);
+    if (req.body.email && req.body.email.toLowerCase() !== req.user.email.toLowerCase()) {
       if (repo.find('users', { email: req.body.email })) throw httpError(409, 'Email already used');
       if (!verifyPassword(req.body.current_password, req.user.password_hash) && req.user.password_hash) throw httpError(403, 'Current password required to change email');
       patch.email = req.body.email;
@@ -172,7 +182,7 @@ export function accountRoutes(docs) {
   t.get('/', { summary: 'List my API tokens' }, (req, res) => res.json(q.all('SELECT id, name, org_id, last_used_at, expires_at, created_at FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC', req.user.id)));
   t.post('/', { summary: 'Create an API token (value returned once). Body {name, expires_days?}' }, (req, res) => {
     if (req.isApi) throw httpError(403, 'Tokens cannot mint tokens');
-    const tok = createApiToken(req.user, req.org.id, req.body.name, Number(req.body.expires_days) || null);
+    const tok = createApiToken(req.user, req.org.id, text(req.body.name, 'Name', 200), Number(req.body.expires_days) || null);
     audit(req, 'token.create', tok.id);
     res.status(201).json({ id: tok.id, name: tok.name, token: tok.token, expires_at: tok.expires_at });
   });
@@ -185,8 +195,8 @@ export function accountRoutes(docs) {
       .map((row) => ({ ...serializeUser({ ...row, is_super_admin: !!row.is_super_admin, totp_enabled: !!row.totp_enabled }), role: row.role, role_id: row.role_id })));
   });
   u.post('/', { summary: 'Add a user to the organization (creates the account if needed). Body {email, name, password?, role_id}', ability: 'manage-users' }, can('manage-users'), async (req, res) => {
-    const { email, name, password, role_id } = req.body;
-    if (!email) throw httpError(422, 'Email is required');
+    const { name, password, role_id } = req.body;
+    const email = validEmail(req.body.email);
     const role = repo.get('roles', role_id) || roleByName('member');
     let user = repo.find('users', { email });
     let invited = false;
@@ -243,14 +253,14 @@ export function accountRoutes(docs) {
   r.get('/', { summary: 'List roles' }, (req, res) => res.json(repo.all('roles', {}, 'is_system DESC, name ASC').map((x) => ({ ...x, users: repo.count('memberships', { role_id: x.id }) }))));
   r.post('/', { summary: 'Create a custom role (super admin)' }, superAdmin, (req, res) => {
     if (!req.body.name) throw httpError(422, 'Name is required');
-    const ab = (req.body.abilities || []).filter((a) => ABILITIES.includes(a));
+    const ab = list(req.body.abilities, 'abilities').filter((a) => ABILITIES.includes(a));
     res.status(201).json(repo.insert('roles', { name: req.body.name, abilities: ab, is_system: false }));
   });
   r.patch('/:id', { summary: 'Update a custom role (super admin)' }, superAdmin, (req, res) => {
     const role = repo.get('roles', req.params.id);
     if (!role) throw httpError(404, 'Not found');
     if (role.is_system) throw httpError(409, 'System roles cannot be modified');
-    res.json(repo.update('roles', role.id, { name: req.body.name ?? role.name, abilities: (req.body.abilities ?? role.abilities).filter((a) => ABILITIES.includes(a)) }));
+    res.json(repo.update('roles', role.id, { name: req.body.name ?? role.name, abilities: (req.body.abilities === undefined ? role.abilities : list(req.body.abilities, 'abilities')).filter((a) => ABILITIES.includes(a)) }));
   });
   r.delete('/:id', { summary: 'Delete a custom role (only when unused)' }, superAdmin, (req, res) => {
     const role = repo.get('roles', req.params.id);

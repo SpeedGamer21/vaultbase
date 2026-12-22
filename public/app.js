@@ -958,7 +958,9 @@ route('/notifications', async () => {
 route('/settings', async () => {
   const st = await api.get('/api/v1/settings');
   const ro = !can('manage-backup-settings');
-  const ta = (v, ph) => h('textarea', { rows: 5, placeholder: ph, disabled: ro }, v || '');
+  // Hooks run as shell commands on the host: only a super admin may change them.
+  const hooksRo = ro || !isSuper();
+  const ta = (v, ph) => h('textarea', { rows: 5, placeholder: ph, disabled: hooksRo }, v || '');
   const pre = ta(st.pre_backup_hook, '#!/bin/sh\n# runs before each backup'), post = ta(st.post_backup_hook, '#!/bin/sh\necho "$BACKUP_DATABASE_NAME $BACKUP_TYPE $BACKUP_FILENAME"'), postR = ta(st.post_restore_hook, '#!/bin/sh\n# e.g. anonymise staging data');
   const comp = select(S.meta.compressions.map((c) => [c, c]), st.default_compression, { disabled: ro });
   const succ = h('input', { type: 'checkbox', checked: st.notify_on_success, disabled: ro });
@@ -971,8 +973,9 @@ route('/settings', async () => {
     h('label', { class: 'check' }, succ, 'Also send backup_succeeded / restore_succeeded events'))),
   card('Hook scripts', h('div', { class: 'form' },
     h('div', { class: 'help' }, 'Shell scripts run by the worker (or agent). A non-zero exit is logged as a warning. Variables: BACKUP_SERVER_ID, BACKUP_SERVER_NAME, BACKUP_DATABASE_NAME, BACKUP_DATABASE_TYPE, BACKUP_TYPE, BACKUP_STRATEGY, BACKUP_FILENAME, BACKUP_FILE_SIZE, BACKUP_CHECKSUM, BACKUP_VOLUME_NAME, RESTORE_SERVER_NAME, RESTORE_DATABASE_NAME, RESTORE_SOURCE_DATABASE, RESTORE_BACKUP_TYPE.'),
+    hooksRo && !ro ? h('div', { class: 'help' }, 'Only a super admin can change hook scripts, because they run as shell commands on the server.') : null,
     field('Before each backup', pre), field('After each successful backup', post), field('After each successful restore', postR),
-    ro ? null : h('div', act('Save settings', async () => { await api.put('/api/v1/settings', { pre_backup_hook: pre.value, post_backup_hook: post.value, post_restore_hook: postR.value, default_compression: comp.value, notify_on_success: succ.checked, failed_snapshot_retention_days: Number(failedDays.value) }); toast('Saved', 'ok'); }, 'primary')))),
+    ro ? null : h('div', act('Save settings', async () => { await api.put('/api/v1/settings', { ...(hooksRo ? {} : { pre_backup_hook: pre.value, post_backup_hook: post.value, post_restore_hook: postR.value }), default_compression: comp.value, notify_on_success: succ.checked, failed_snapshot_retention_days: Number(failedDays.value) }); toast('Saved', 'ok'); }, 'primary')))),
   card('Client tools on this worker', h('div', { class: 'checks' }, tools.map(([t, ok]) => h('span', { class: 'badge ' + (ok ? 'ok' : 'queued') }, ok ? '✓ ' : '✕ ', t))), h('span', { class: 'help' }, 'The Docker image bundles all of them')));
 });
 

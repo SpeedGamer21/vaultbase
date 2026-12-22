@@ -11,7 +11,7 @@ import sqlite from './sqlite.js';
 import firebird from './firebird.js';
 import redis from './redis.js';
 
-export const DRIVERS = { mysql, mariadb: mysql, postgres, mssql, mongodb, sqlite, firebird, redis, valkey: redis };
+export const DRIVERS = Object.assign(Object.create(null), { mysql, mariadb: mysql, postgres, mssql, mongodb, sqlite, firebird, redis, valkey: redis });
 for (const d of new Set(Object.values(DRIVERS))) if (d.native) d.native.parent = d;
 
 export function driverFor(type) {

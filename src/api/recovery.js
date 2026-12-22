@@ -8,30 +8,34 @@ import {
   enqueueDrill, enqueuePitrRestore, enqueueBackup, enqueueReplicate, pitrWindows, resolvePitr, drillRestorePoint, events,
 } from '../jobs/service.js';
 import { reloadSchedules, validateCron, nextRuns } from '../jobs/scheduler.js';
-import { docRouter, owned, httpError } from './util.js';
+import { docRouter, owned, httpError, list, obj, objList, text } from './util.js';
 
 const fam = (t) => (t === 'mariadb' ? 'mysql' : t === 'valkey' ? 'redis' : t);
 
 /** Validate and normalise restore options (selective restore, masking) for a target engine. */
-export function cleanRestoreOptions(type, o = {}) {
+export function cleanRestoreOptions(type, input = {}) {
   const def = DB_TYPES[type] || {};
+  const o = obj(input, 'options');
   const out = { ...o };
+  if (o.tables !== undefined && o.tables !== null && typeof o.tables !== 'string' && !Array.isArray(o.tables)) throw httpError(422, 'tables must be a list of names');
   const tables = parseList(o.tables);
   if (tables.length) {
     if (!def.selective) throw httpError(422, `${def.label || type} backups can only be restored whole`);
     out.tables = tables;
     if (o.rename_suffix) {
+      if (typeof o.rename_suffix !== 'string') throw httpError(422, 'The rename suffix must be text');
       if (!/^[A-Za-z0-9_]{1,30}$/.test(o.rename_suffix)) throw httpError(422, 'The rename suffix may only use letters, digits and _ (max 30)');
       if (def.selective === 'keys') throw httpError(422, 'Redis/Valkey keys cannot be renamed on restore');
     } else delete out.rename_suffix;
     out.drop = false;
   } else { delete out.tables; delete out.rename_suffix; }
-  if (o.mask?.length) {
+  const mask = objList(o.mask, 'mask');
+  if (mask.length) {
     if (!def.mask) throw httpError(422, `Masking is not available for ${def.label || type}`);
-    out.mask = o.mask.map((r) => {
-      const rule = { table: String(r.table || '').trim(), column: String(r.column || '').trim(), method: r.method, ...(r.method === 'fixed' ? { value: String(r.value ?? '') } : {}) };
+    out.mask = mask.map((r) => {
+      const rule = { table: (text(r.table, 'Masking table', 128) || '').trim(), column: (text(r.column, 'Masking column', 128) || '').trim(), method: r.method, ...(r.method === 'fixed' ? { value: text(r.value, 'Masking value', 4000) ?? '' } : {}) };
       if (!rule.table || !rule.column || rule.table.length > 128 || rule.column.length > 128) throw httpError(422, 'Each masking rule needs a table and a column');
-      if (!MASK_METHODS[rule.method]) throw httpError(422, `Unknown masking method ${r.method}`);
+      if (typeof rule.method !== 'string' || !Object.hasOwn(MASK_METHODS, rule.method)) throw httpError(422, `Unknown masking method ${r.method}`);
       return rule;
     });
   } else delete out.mask;
@@ -40,16 +44,16 @@ export function cleanRestoreOptions(type, o = {}) {
 
 function cleanChecks(type, checks = []) {
   const def = DB_TYPES[type] || {};
-  return (checks || []).map((c) => {
-    if (!CHECK_KINDS[c.kind]) throw httpError(422, `Unknown check ${c.kind}`);
+  return objList(checks, 'checks').map((c) => {
+    if (typeof c.kind !== 'string' || !Object.hasOwn(CHECK_KINDS, c.kind)) throw httpError(422, `Unknown check ${c.kind}`);
     if (c.kind === 'min_tables' && def.tables === false) throw httpError(422, `${def.label} has no tables: use a query check such as DBSIZE`);
     if (c.kind === 'query') {
       if (!def.check) throw httpError(422, `${def.label} has no query checks: use table and age checks`);
-      if (!String(c.sql || '').trim()) throw httpError(422, 'Query checks need a query');
+      if (!(text(c.sql, 'The check query', 4000) || '').trim()) throw httpError(422, 'Query checks need a query');
       if (c.op && !CHECK_OPS.includes(c.op)) throw httpError(422, `Unknown comparison ${c.op}`);
-      return { kind: 'query', name: c.name ? String(c.name).slice(0, 120) : undefined, sql: String(c.sql).slice(0, 4000), op: c.op || 'nonempty', value: c.value ?? '' };
+      return { kind: 'query', name: c.name ? text(c.name, 'The check name', 120) : undefined, sql: String(c.sql), op: c.op || 'nonempty', value: text(c.value, 'The check value') ?? '' };
     }
-    if (!Number.isFinite(Number(c.value)) || Number(c.value) < 0) throw httpError(422, `${CHECK_KINDS[c.kind]}: N must be a number`);
+    if (typeof c.value === 'object' || c.value === '' || !Number.isFinite(Number(c.value)) || Number(c.value) < 0) throw httpError(422, `${CHECK_KINDS[c.kind]}: N must be a number`);
     return { kind: c.kind, value: Number(c.value) };
   });
 }
@@ -58,15 +62,16 @@ export function recoveryRoutes(docs) {
   // ---------------- restore drills ----------------
   const d = docRouter('/api/v1/drills', 'Restore drills', docs);
   const drillRow = (req, b, prev) => {
+    const opts = obj(b.options ?? prev?.options, 'options');
     const src = owned('servers', req, b.source_server_id ?? prev?.source_server_id);
     const tgt = owned('servers', req, b.target_server_id ?? prev?.target_server_id);
     if (fam(src.type) !== fam(tgt.type)) throw httpError(422, 'Source and target must be the same database type');
     const row = {
-      name: b.name ?? prev?.name, source_server_id: src.id, source_database: b.source_database ?? prev?.source_database,
-      target_server_id: tgt.id, target_database: b.target_database ?? prev?.target_database,
-      cron: (b.cron ?? prev?.cron ?? '') || null, enabled: b.enabled ?? prev?.enabled ?? true,
+      name: text(b.name, 'name', 200) ?? prev?.name, source_server_id: src.id, source_database: text(b.source_database, 'source_database') ?? prev?.source_database,
+      target_server_id: tgt.id, target_database: text(b.target_database, 'target_database') ?? prev?.target_database,
+      cron: (text(b.cron, 'cron', 200) ?? prev?.cron ?? '') || null, enabled: !!(b.enabled ?? prev?.enabled ?? true),
       checks: cleanChecks(tgt.type, b.checks ?? prev?.checks ?? []),
-      options: { drop_after: (b.options ?? prev?.options ?? {}).drop_after !== false, ...cleanRestoreOptions(tgt.type, { mask: (b.options ?? prev?.options ?? {}).mask }) },
+      options: { drop_after: opts.drop_after !== false, ...cleanRestoreOptions(tgt.type, { mask: opts.mask }) },
     };
     delete row.options.drop;
     if (!row.name || !row.source_database || !row.target_database) throw httpError(422, 'name, source_database and target_database are required');
@@ -105,8 +110,8 @@ export function recoveryRoutes(docs) {
   // ---------------- point-in-time recovery ----------------
   const p = docRouter('/api/v1/pitr', 'Point-in-time recovery', docs);
   p.get('/', { summary: 'Recoverable time ranges of a database. Query: server_id, database' }, (req, res) => {
-    const server = owned('servers', req, String(req.query.server_id || ''));
-    const database = String(req.query.database || '');
+    const server = owned('servers', req, req.query.server_id);
+    const database = typeof req.query.database === 'string' ? req.query.database : '';
     if (!database) throw httpError(422, 'database is required');
     const windows = pitrWindows(req.org.id, server.id, database);
     const points = q.all("SELECT id, backup_type, method, created_at FROM snapshots WHERE org_id = ? AND server_id = ? AND database_name = ? AND status = 'completed' AND file_missing = 0 ORDER BY created_at", req.org.id, server.id, database);
@@ -117,33 +122,38 @@ export function recoveryRoutes(docs) {
     });
   });
   p.get('/resolve', { summary: 'Preview what a point-in-time restore would use. Query: server_id, database, time (ISO)' }, (req, res) => {
-    const server = owned('servers', req, String(req.query.server_id || ''));
-    const t = Date.parse(String(req.query.time || ''));
+    const server = owned('servers', req, req.query.server_id);
+    const t = typeof req.query.time === 'string' ? Date.parse(req.query.time) : NaN;
     if (!Number.isFinite(t)) throw httpError(422, 'time must be an ISO date');
-    const r = resolvePitr(req.org.id, server.id, String(req.query.database || ''), t);
+    const r = resolvePitr(req.org.id, server.id, typeof req.query.database === 'string' ? req.query.database : '', t);
     res.json(r ? { mode: r.mode, stop_at: r.stop_at ? new Date(r.stop_at).toISOString() : null, snapshot: { id: r.snapshot.id, backup_type: r.snapshot.backup_type, created_at: r.snapshot.created_at } } : null);
   });
   p.post('/restore', { summary: 'Restore a database as it was at a moment. Body {server_id, database, time, target_server_id, target_database, capture_latest, options}', ability: 'operate-restores' }, can('operate-restores'), (req, res) => {
     const b = req.body;
     const source = owned('servers', req, b.server_id);
     const target = owned('servers', req, b.target_server_id || source.id);
-    const t = Date.parse(b.time);
+    const database = text(b.database, 'database');
+    if (!database) throw httpError(422, 'database is required');
+    const targetDatabase = text(b.target_database, 'target_database') || database;
+    const t = typeof b.time === 'string' ? Date.parse(b.time) : NaN;
     if (!Number.isFinite(t)) throw httpError(422, 'time must be an ISO date');
     if (t > Date.now() + 60000) throw httpError(422, 'That time is in the future');
-    const options = cleanRestoreOptions(target.type, b.options || {});
+    // Refuse a wrong target before capture_latest queues a backup that nothing would use.
+    if (fam(source.type) !== fam(target.type)) throw httpError(422, `Cannot restore a ${source.type} backup into a ${target.type} server`);
+    const options = cleanRestoreOptions(target.type, b.options);
     let waitFor = null;
-    const windows = pitrWindows(req.org.id, source.id, b.database);
+    const windows = pitrWindows(req.org.id, source.id, database);
     const newest = Math.max(0, ...windows.map((w) => w.to));
     if (b.capture_latest && t > newest) {
       const planId = windows.sort((x, y) => y.to - x.to)[0]?.plan_id
-        || repo.all('plans', { org_id: req.org.id, server_id: source.id }).find((x) => x.strategy === 'native' && x.databases?.includes(b.database))?.id;
+        || repo.all('plans', { org_id: req.org.id, server_id: source.id }).find((x) => x.strategy === 'native' && x.databases?.includes(database))?.id;
       const plan = planId ? repo.get('plans', planId) : null;
       if (!plan) throw httpError(422, 'No native backup plan covers this database: cannot capture the latest changes first');
-      const bj = enqueueBackup({ plan, database: b.database, backupType: 'incremental', trigger: 'pitr', userId: req.user.id });
+      const bj = enqueueBackup({ plan, database, backupType: 'incremental', trigger: 'pitr', userId: req.user.id });
       waitFor = bj.id;
     }
-    const job = enqueuePitrRestore({ orgId: req.org.id, sourceServer: source, database: b.database, targetMs: t, targetServer: target, targetDatabase: b.target_database || b.database, options, userId: req.user.id, waitFor });
-    events.emit('enqueue'); audit(req, 'restore.pitr', source.id, { database: b.database, time: new Date(t).toISOString(), target: target.id });
+    const job = enqueuePitrRestore({ orgId: req.org.id, sourceServer: source, database, targetMs: t, targetServer: target, targetDatabase, options, userId: req.user.id, waitFor });
+    events.emit('enqueue'); audit(req, 'restore.pitr', source.id, { database, time: new Date(t).toISOString(), target: target.id });
     res.status(202).json({ ...job, waits_for: waitFor });
   });
 
@@ -151,7 +161,7 @@ export function recoveryRoutes(docs) {
   const c = docRouter('/api/v1/snapshots-copy', 'Backups', docs);
   c.post('/', { summary: 'Copy backups to another volume. Body {ids: [], volume_id}', ability: 'run-backups' }, can('run-backups'), (req, res) => {
     const vol = owned('volumes', req, req.body.volume_id);
-    const ids = (req.body.ids || []).filter((id) => repo.get('snapshots', id, { org_id: req.org.id })?.status === 'completed');
+    const ids = list(req.body.ids, 'ids').filter((id) => typeof id === 'string' && repo.get('snapshots', id, { org_id: req.org.id })?.status === 'completed');
     if (!ids.length) throw httpError(422, 'Select completed backups');
     // A copy is useless without the rest of its chain: include every artifact the selection depends on.
     const all = new Set();

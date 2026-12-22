@@ -9,7 +9,9 @@ import { repo, q, db } from './db.js';
 import { hashPassword, seal, unseal, randomToken } from './crypto.js';
 
 const [cmd, ...args] = process.argv.slice(2);
-const user = (email) => { const u = repo.find('users', { email }); if (!u) { console.error('No user with email ' + email); process.exit(1); } return u; };
+const user = (email) => {
+  if (!email) { console.error('Give the email of the user'); process.exit(1); }
+  const u = repo.find('users', { email }); if (!u) { console.error('No user with email ' + email); process.exit(1); } return u; };
 
 switch (cmd) {
   case 'user:reset-password': {
