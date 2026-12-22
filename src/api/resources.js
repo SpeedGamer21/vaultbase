@@ -10,7 +10,7 @@ import { enqueueBackup, enqueueReplicate, events } from '../jobs/service.js';
 import { readOnlySql } from '../drivers/common.js';
 import { COMPRESSION_LEVELS } from '../backup/artifact.js';
 import { reloadSchedules, validateCron, nextRuns } from '../jobs/scheduler.js';
-import { docRouter, owned, httpError, serializeServer, serializeVolume, serializeChannel, serializeSsh } from './util.js';
+import { docRouter, owned, httpError, serializeServer, serializeVolume, serializeChannel, serializeSsh, list, obj, objList } from './util.js';
 
 const COLUMNS = new Set(['host', 'port', 'username']);
 
@@ -19,7 +19,8 @@ function serverFromBody(body, prev) {
   const def = DB_TYPES[type];
   if (!def) throw httpError(422, 'Unknown database type');
   const flat = { ...(body.options || {}), ...body };
-  const { config, secret } = splitFields(def.fields, flat, prev?.secret || {});
+  const prevConfig = prev ? { host: prev.host, port: prev.port, username: prev.username, ...(prev.options || {}) } : null;
+  const { config, secret } = splitFields(def.fields, flat, prev?.secret || {}, prevConfig);
   validateRequired(def.fields, config, secret);
   const row = { type, name: body.name ?? prev?.name, options: { ...(prev?.options || {}) }, secret };
   if (!row.name) throw httpError(422, 'Name is required');
@@ -38,6 +39,8 @@ async function withServerConn(server, fn) {
   catch (e) { e.logs = logs; throw e; }
   finally { ctx.cleanup(); }
 }
+
+const HOOK_KEYS = ['pre_backup_hook', 'post_backup_hook', 'post_restore_hook'];
 
 export function resourcesRoutes(docs) {
   // ---------------- database servers ----------------
@@ -61,6 +64,10 @@ export function resourcesRoutes(docs) {
     const row = serverFromBody(req.body, prev);
     if (row.ssh_config_id) owned('ssh_configs', req, row.ssh_config_id);
     if (row.agent_id) owned('agents', req, row.agent_id);
+    if (row.agent_id && row.agent_id !== prev.agent_id) {
+      const plan = repo.all('plans', { server_id: prev.id }).find((x) => (x.volume_ids || []).some((id) => repo.get('volumes', id)?.type === 'local'));
+      if (plan) throw httpError(422, `The backup plan "${plan.name}" writes to a local volume, which an agent cannot reach: move it to a remote volume first`);
+    }
     const up = repo.update('servers', prev.id, row);
     audit(req, 'server.update', up.id);
     res.json(serializeServer(up));
@@ -148,7 +155,7 @@ export function resourcesRoutes(docs) {
   const volumeRow = (b, prev) => {
     const type = prev?.type || b.type; const def = VOLUME_TYPES[type];
     if (!def) throw httpError(422, 'Unknown volume type');
-    const { config, secret } = splitFields(def.fields, { ...(b.config || {}), ...b }, prev?.secret || {});
+    const { config, secret } = splitFields(def.fields, { ...obj(b.config, 'config'), ...b }, prev?.secret || {}, prev?.config || null);
     validateRequired(def.fields, config, secret);
     if (prev && repo.count('snapshot_copies', { volume_id: prev.id })) {
       for (const fd of def.fields.filter((x) => x.location)) if ((prev.config?.[fd.key] ?? null) !== (config[fd.key] ?? null)) throw httpError(409, `"${fd.label}" cannot change once the volume holds backups`);
@@ -187,19 +194,23 @@ export function resourcesRoutes(docs) {
     const def = DB_TYPES[server.type];
     const row = {
       server_id: server.id, name: b.name ?? prev?.name ?? `${server.name} backups`,
-      databases: b.databases ?? prev?.databases ?? [], volume_ids: b.volume_ids ?? prev?.volume_ids ?? [],
-      replica_volume_ids: b.replica_volume_ids ?? prev?.replica_volume_ids ?? [],
+      databases: b.databases === undefined ? prev?.databases ?? [] : list(b.databases, 'databases'),
+      volume_ids: b.volume_ids === undefined ? prev?.volume_ids ?? [] : list(b.volume_ids, 'volume_ids'),
+      replica_volume_ids: b.replica_volume_ids === undefined ? prev?.replica_volume_ids ?? [] : list(b.replica_volume_ids, 'replica_volume_ids'),
       compression: b.compression ?? prev?.compression ?? getSettings(req.org.id).default_compression,
       encrypted: b.encrypted ?? prev?.encrypted ?? false, strategy: b.strategy ?? prev?.strategy ?? 'delta',
-      schedules: b.schedules ?? prev?.schedules ?? [], retention: b.retention ?? prev?.retention ?? { mode: 'gfs', daily: 7, weekly: 4, monthly: 12, snapshots_keep: 0 },
-      options: { ...(prev?.options || {}), ...(b.options || {}) }, enabled: b.enabled ?? prev?.enabled ?? true,
+      schedules: b.schedules === undefined ? prev?.schedules ?? [] : objList(b.schedules, 'schedules'),
+      retention: b.retention === undefined ? prev?.retention ?? { mode: 'gfs', daily: 7, weekly: 4, monthly: 12, snapshots_keep: 0 } : obj(b.retention, 'retention'),
+      options: { ...(prev?.options || {}), ...obj(b.options, 'options') }, enabled: b.enabled ?? prev?.enabled ?? true,
       timeout_minutes: Number(b.timeout_minutes ?? prev?.timeout_minutes ?? 360),
     };
     if (!COMPRESSIONS[row.compression]) throw httpError(422, 'Unknown compression');
     if (!STRATEGIES[row.strategy]) throw httpError(422, 'Unknown strategy');
     if (row.strategy === 'native' && !def.native.length) throw httpError(422, `${def.label} has no native incremental mechanism: use the delta strategy`);
     if (!row.volume_ids.length) throw httpError(422, 'Select at least one volume');
-    for (const id of row.volume_ids) owned('volumes', req, id);
+    const local = row.volume_ids.map((id) => owned('volumes', req, id)).filter((x) => x.type === 'local');
+    // An agent uploads straight from its own host, which cannot reach a folder on the Vaultbase host.
+    if (server.agent_id && local.length) throw httpError(422, `"${server.name}" is reached through an agent, which cannot write to the local volume "${local[0].name}": use a remote volume (local volumes can still be replicas)`);
     row.replica_volume_ids = [...new Set(row.replica_volume_ids)].filter((id) => !row.volume_ids.includes(id));
     for (const id of row.replica_volume_ids) owned('volumes', req, id);
     const lvl = row.options.compression_level;
@@ -211,6 +222,8 @@ export function resourcesRoutes(docs) {
       row.options.compression_level = Number(lvl);
     }
     if (!Array.isArray(row.databases) || !row.databases.length) throw httpError(422, 'Select at least one database');
+    if (row.databases.some((x) => typeof x !== 'string' || !x)) throw httpError(422, 'Database names must be text');
+    if ([...row.volume_ids, ...row.replica_volume_ids].some((x) => typeof x !== 'string')) throw httpError(422, 'Volume ids must be text');
     for (const sc of row.schedules) {
       if (!BACKUP_TYPES[sc.type]) throw httpError(422, 'Unknown backup type ' + sc.type);
       validateCron(sc.cron);
@@ -286,9 +299,9 @@ export function resourcesRoutes(docs) {
   const chRow = (b, prev) => {
     const type = prev?.type || b.type; const def = NOTIFY_TYPES[type];
     if (!def) throw httpError(422, 'Unknown channel type');
-    const { config, secret } = splitFields(def.fields, { ...(b.config || {}), ...b }, prev?.secret || {});
+    const { config, secret } = splitFields(def.fields, { ...obj(b.config, 'config'), ...b }, prev?.secret || {}, prev?.config || null);
     validateRequired(def.fields, config, secret);
-    const evs = (b.events ?? prev?.events ?? ['backup_failed', 'restore_failed', 'files_missing']).filter((e) => NOTIFY_EVENTS[e]);
+    const evs = (b.events === undefined ? prev?.events ?? ['backup_failed', 'restore_failed', 'files_missing'] : list(b.events, 'events')).filter((e) => NOTIFY_EVENTS[e]);
     return { type, name: b.name ?? prev?.name ?? def.label, config, secret, events: evs, enabled: b.enabled ?? prev?.enabled ?? true };
   };
   n.get('/', { summary: 'List notification channels' }, (req, res) => res.json(repo.all('notification_channels', { org_id: req.org.id }, 'name ASC').map(serializeChannel)));
@@ -308,7 +321,11 @@ export function resourcesRoutes(docs) {
   // ---------------- settings ----------------
   const st = docRouter('/api/v1/settings', 'Settings', docs);
   st.get('/', { summary: 'Get organisation settings (hooks, defaults)' }, (req, res) => res.json(getSettings(req.org.id)));
-  st.put('/', { summary: 'Update organisation settings', ability: 'manage-backup-settings' }, can('manage-backup-settings'), (req, res) => {
+  st.put('/', { summary: 'Update organisation settings. Hook scripts run as shell commands on the worker or agent host, so only a super admin may change them', ability: 'manage-backup-settings' }, can('manage-backup-settings'), (req, res) => {
+    const cur = getSettings(req.org.id);
+    const hookChanged = HOOK_KEYS.some((k) => req.body[k] !== undefined && (req.body[k] ?? '') !== (cur[k] ?? ''));
+    if (hookChanged && !req.user.is_super_admin) throw httpError(403, 'Only a super admin can change hook scripts: they run as shell commands on the server');
+    for (const k of HOOK_KEYS) if (req.body[k] !== undefined && typeof req.body[k] !== 'string') throw httpError(422, `${k} must be text`);
     audit(req, 'settings.update', req.org.id, Object.keys(req.body));
     res.json(putSettings(req.org.id, req.body));
   });

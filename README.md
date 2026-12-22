@@ -313,6 +313,7 @@ A typical use is *refresh staging from production every night*. Add a post-resto
 - **Backup settings** has the default compression, success notifications, failed-record purge, and **hook scripts**:
   - *Before backup*, *after backup* and *after restore*, each a shell script with variables such as `BACKUP_DATABASE_NAME`, `BACKUP_TYPE`, `BACKUP_FILENAME`, `BACKUP_CHECKSUM` and `RESTORE_DATABASE_NAME`.
   - A failing hook is logged as a warning and never fails the backup.
+  - Hooks run as shell commands on the worker or agent host, so only a **super admin** can change them. Organization admins can still edit the other settings.
 - A daily job (`BACKUP_VERIFY_FILES_CRON`) checks that every artifact still exists on its volumes and flags missing ones on the dashboard.
   You can also trigger it with **Verify now**.
 - Failed uploads are retried after 30 s, 2 min and 5 min without re-dumping.

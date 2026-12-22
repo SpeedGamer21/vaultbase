@@ -49,7 +49,7 @@ export class Chunker {
 const hashHex = (b) => crypto.createHash('sha256').update(b).digest('hex');
 
 // ---------- Compression ----------
-export const COMPRESSION_LEVELS = { gzip: { min: 1, max: 9, default: 6 }, zstd: { min: 1, max: 19, default: 6 } };
+export const COMPRESSION_LEVELS = Object.assign(Object.create(null), { gzip: { min: 1, max: 9, default: 6 }, zstd: { min: 1, max: 19, default: 6 } });
 export function compressor(kind, level) {
   const lv = (k) => { const r = COMPRESSION_LEVELS[k]; const n = Number(level); return Number.isInteger(n) && n >= r.min && n <= r.max ? n : r.default; };
   if (kind === 'gzip') return zlib.createGzip({ level: lv('gzip') });

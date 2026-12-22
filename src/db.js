@@ -154,25 +154,35 @@ export const q = {
 };
 function norm(v) { return v === undefined ? null : typeof v === 'boolean' ? (v ? 1 : 0) : v; }
 
-function where(obj = {}) {
-  const keys = Object.keys(obj).filter((k) => obj[k] !== undefined);
+const scalar = (k, v) => {
+  if (v !== null && typeof v === 'object') throw Object.assign(new Error(`Invalid value for ${k}`), { status: 422 });
+  return norm(v);
+};
+
+/**
+ * WHERE clause from {column: value}. A list means IN, null means IS NULL. With strict (get/find, which look
+ * up one specific row) an undefined value also means IS NULL, so a missing id matches nothing instead of
+ * silently dropping the condition and returning the first row of the table.
+ */
+function where(obj = {}, strict = false) {
+  const keys = Object.keys(obj).filter((k) => strict || obj[k] !== undefined);
   if (!keys.length) return { sql: '', params: [] };
   const parts = [], params = [];
   for (const k of keys) {
-    if (obj[k] === null) parts.push(`${k} IS NULL`);
-    else if (Array.isArray(obj[k])) { parts.push(`${k} IN (${obj[k].map(() => '?').join(',') || 'NULL'})`); params.push(...obj[k].map(norm)); }
-    else { parts.push(`${k} = ?`); params.push(norm(obj[k])); }
+    if (obj[k] === null || obj[k] === undefined) parts.push(`${k} IS NULL`);
+    else if (Array.isArray(obj[k])) { parts.push(`${k} IN (${obj[k].map(() => '?').join(',') || 'NULL'})`); params.push(...obj[k].map((v) => scalar(k, v))); }
+    else { parts.push(`${k} = ?`); params.push(scalar(k, obj[k])); }
   }
   return { sql: ' WHERE ' + parts.join(' AND '), params };
 }
 
 export const repo = {
   get(table, id, extra = {}) {
-    const w = where({ id, ...extra });
+    const w = where({ id, ...extra }, true);
     return decode(table, db.prepare(`SELECT * FROM ${table}${w.sql}`).get(...w.params));
   },
   find(table, cond) {
-    const w = where(cond);
+    const w = where(cond, true);
     return decode(table, db.prepare(`SELECT * FROM ${table}${w.sql} LIMIT 1`).get(...w.params));
   },
   all(table, cond = {}, order = 'created_at DESC', limit) {
@@ -224,14 +234,14 @@ export function getSettings(orgId) {
   const rows = q.all('SELECT key, value FROM settings WHERE org_id = ?', orgId);
   const s = { ...DEFAULT_SETTINGS };
   for (const r of rows) {
-    if (!(r.key in DEFAULT_SETTINGS)) continue;
+    if (!Object.hasOwn(DEFAULT_SETTINGS, r.key)) continue;
     try { s[r.key] = JSON.parse(r.value); } catch { s[r.key] = r.value; }
   }
   return s;
 }
 export function putSettings(orgId, patch) {
   for (const [k, v] of Object.entries(patch)) {
-    if (!(k in DEFAULT_SETTINGS)) continue;
+    if (!Object.hasOwn(DEFAULT_SETTINGS, k)) continue;
     q.run('INSERT INTO settings (org_id, key, value) VALUES (?, ?, ?) ON CONFLICT(org_id, key) DO UPDATE SET value = excluded.value', orgId, k, JSON.stringify(v));
   }
   return getSettings(orgId);

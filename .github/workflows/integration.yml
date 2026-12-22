@@ -3,7 +3,7 @@ name: Integration
 # Real engines in Docker, driven through the HTTP API exactly as in production.
 on:
   push:
-    branches: [main, 'feature/**']
+    branches: [main, 'feature/**', 'fix/**']
   pull_request:
   workflow_dispatch:
   schedule:

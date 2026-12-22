@@ -10,7 +10,7 @@ import { cleanRestoreOptions } from './recovery.js';
 import { linearForecast, reconstructSeries } from '../forecast.js';
 import { cancelJob } from '../jobs/queue.js';
 import { reloadSchedules, validateCron, nextRuns, scheduleSummary } from '../jobs/scheduler.js';
-import { docRouter, owned, httpError, page } from './util.js';
+import { docRouter, owned, httpError, page, list, text } from './util.js';
 
 function snapshotFilters(req) {
   const w = ['s.org_id = ?'], p = [req.org.id];
@@ -98,7 +98,7 @@ export function backupRoutes(docs) {
     res.status(202).json(queueDelete(req, [snap.id], req.query.cascade === 'true'));
   });
   s.post('/bulk-delete', { summary: 'Bulk delete. Body {ids?: [], filters?: {...}, cascade?: bool}', ability: 'delete-snapshots' }, can('delete-snapshots'), (req, res) => {
-    let ids = req.body.ids || [];
+    let ids = list(req.body.ids, 'ids').filter((id) => typeof id === 'string');
     if (!ids.length && req.body.filters) {
       const fake = { ...req, query: req.body.filters };
       const { where, params } = snapshotFilters(fake);
@@ -135,7 +135,7 @@ export function backupRoutes(docs) {
   s.post('/:id/restore', { summary: 'Restore. Body {target_server_id, target_database, options:{drop, parallel, owner_user, target_data_dir, full_instance, tables, rename_suffix, mask}}', ability: 'operate-restores' }, can('operate-restores'), (req, res) => {
     const snap = owned('snapshots', req);
     const target = owned('servers', req, req.body.target_server_id || snap.server_id);
-    const tdb = req.body.target_database || snap.database_name;
+    const tdb = text(req.body.target_database, 'target_database') || snap.database_name;
     const job = enqueueRestore({ snapshot: snap, targetServer: target, targetDatabase: tdb, options: cleanRestoreOptions(target.type, req.body.options || {}), userId: req.user.id, orgId: req.org.id });
     events.emit('enqueue');
     audit(req, 'restore.start', snap.id, { target: target.id, database: tdb });

@@ -198,11 +198,15 @@ export const NOTIFY_TYPES = {
   webhook: { label: 'Generic webhook', fields: [f('url', 'URL', 'text', { required: true }), f('secret', 'Webhook secret (X-Webhook-Token)', 'password', { secret: true })] },
 };
 
-/** Split a submitted flat object into {config, secret} for a field schema, keeping existing secrets when left blank. */
-export function splitFields(fields, input = {}, prevSecret = {}) {
+/**
+ * Split a submitted flat object into {config, secret} for a field schema, keeping existing secrets when left blank.
+ * On an update (prevConfig given) a field the body leaves out keeps its current value, so a PATCH can be partial.
+ */
+export function splitFields(fields, input = {}, prevSecret = {}, prevConfig = null) {
   const config = {}, secret = { ...(prevSecret || {}) };
   for (const fd of fields) {
     let v = input[fd.key];
+    if (v === undefined && !fd.secret && prevConfig && Object.hasOwn(prevConfig, fd.key)) { config[fd.key] = prevConfig[fd.key]; continue; }
     if (fd.type === 'number' && v !== undefined && v !== null && v !== '') v = Number(v);
     if (fd.type === 'bool') v = v === undefined ? fd.default ?? false : !!v;
     if (fd.type === 'list' && typeof v === 'string') v = v.split(/\r?\n|,/).map((s) => s.trim()).filter(Boolean);
@@ -228,3 +232,7 @@ export function validateRequired(fields, config, secret) {
 // Upload speed limit, offered on every volume type that streams uploads itself.
 const LIMIT = f('bandwidth_limit_mbps', 'Upload speed limit (Mbit/s)', 'number', { advanced: true, help: 'Empty or 0 = unlimited. Useful for off-site links.' });
 for (const k of ['local', 's3', 'sftp', 'ftp', 'azure', 'gdrive']) VOLUME_TYPES[k].fields.push(LIMIT);
+
+// These maps are looked up with names from request bodies: without a prototype, "constructor" or
+// "toString" is an unknown type like any other instead of a match.
+for (const m of [SYSTEM_ROLES, BACKUP_TYPES, STRATEGIES, COMPRESSIONS, DB_TYPES, VOLUME_TYPES, NOTIFY_EVENTS, MASK_METHODS, CHECK_KINDS, NOTIFY_TYPES]) Object.setPrototypeOf(m, null);

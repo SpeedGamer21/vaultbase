@@ -77,7 +77,8 @@ async function callTool(req, name, args = {}) {
       const source = repo.get('servers', args.server_id, { org_id: org });
       const target = repo.get('servers', args.target_server_id || args.server_id, { org_id: org });
       if (!source || !target) throw new Error('Server not found');
-      const t = Date.parse(args.time);
+      if (typeof args.database !== 'string' || !args.database) throw new Error('database is required');
+      const t = typeof args.time === 'string' ? Date.parse(args.time) : NaN;
       if (!Number.isFinite(t)) throw new Error('time must be an ISO date');
       const plan = resolvePitr(org, source.id, args.database, t);
       if (!plan) throw new Error('No backup of this database is older than that time');
