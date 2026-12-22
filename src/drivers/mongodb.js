@@ -108,7 +108,9 @@ export default {
       if (!from) throw new Error('Reference backup has no oplog position');
       const to = await latestOplogTs(conn, ctx);
       const esc = db.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const query = JSON.stringify({ ts: { $gt: { $timestamp: from }, $lte: { $timestamp: to } }, ns: { $regex: `^${esc}\\.` } });
+      // Batched writes and transactions are logged as applyOps commands on admin.$cmd: keep those touching this database too.
+      const nsRe = { $regex: `^${esc}\\.` };
+      const query = JSON.stringify({ ts: { $gt: { $timestamp: from }, $lte: { $timestamp: to } }, $or: [{ ns: nsRe }, { ns: 'admin.$cmd', 'o.applyOps.ns': nsRe }] });
       ctx.log('info', `Dumping oplog ${from.t}:${from.i} → ${to.t}:${to.i}`);
       await withConfig(conn, ctx, (cfg) => run(requireTool('mongodump'), [cfg, '--db=local', '--collection=oplog.rs', `--query=${query}`, '--out=-'], { stdout: out, log: ctx.log, signal: ctx.signal, mask: [conn.password] }));
       return { format: 'mongo-oplog', oplog: to, from, pitr_from: from.t * 1000, pitr_to: to.t * 1000 };
