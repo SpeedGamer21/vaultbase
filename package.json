@@ -1,6 +1,6 @@
 {
   "name": "vaultbase",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Self-hosted database backup manager: full, incremental, differential and snapshot backups for MySQL, MariaDB, PostgreSQL, SQL Server, MongoDB, SQLite, Firebird, Redis and Valkey.",
   "type": "module",
   "main": "src/server.js",
