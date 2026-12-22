@@ -113,7 +113,7 @@ const firebird = {
 
 const redisLike = (type, port, cliName) => ({
   server: { type, host: '127.0.0.1', port, format: 'logical', db_index: 0 },
-  db: 'db0', target: (k) => 'db' + (1 + ['full', 'inc', 'diff', 'snap'].indexOf(k)), keysFilter: true,
+  db: 'db0', target: (k) => 'db' + (1 + ['full', 'inc', 'diff', 'snap'].indexOf(k)), keysFilter: true, snapshotRestorable: false, // snapshots are RDB files
   cli(db, ...args) { return sh(cliName, ['-p', String(port), '-n', db.slice(2), ...args]); },
   create(db) { this.cli(db, 'FLUSHDB'); },
   seed(db, n, start = 0) { this.cli(db, 'EVAL', "for i = tonumber(ARGV[1]), tonumber(ARGV[2]) do redis.call('SET', 'item:' .. i, 'v' .. i) end return 1", '0', String(start), String(start + n - 1)); },
@@ -194,7 +194,7 @@ for (const name of Object.keys(E)) {
     const snap = await backup(planId, 'snapshot');
     const sid = await server(name);
     const cases = [['full', full, 3000], ['inc', inc, 3200], ['diff', diff, 3500]];
-    if (!e.snapshotPhysical) cases.push(['snap', snap, 3500]);
+    if (!e.snapshotPhysical && e.snapshotRestorable !== false) cases.push(['snap', snap, 3500]);
     for (const [k, s, n] of cases) {
       const target = targetName(name, k);
       ok(await restore(s.id, sid, target), `${name} restore ${k}`);

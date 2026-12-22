@@ -93,6 +93,8 @@ const MIGRATIONS = [
     last_job_id TEXT, created_at TEXT);
   CREATE TABLE usage_samples (org_id TEXT NOT NULL, volume_id TEXT NOT NULL, day TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY(org_id, volume_id, day));
   `,
+  // 3: a restore into a native chain's own database starts a new timeline: the next backup of that chain must be a full.
+  `CREATE TABLE chain_barriers (chain_key TEXT PRIMARY KEY, at TEXT NOT NULL);`,
 ];
 
 function migrate() {

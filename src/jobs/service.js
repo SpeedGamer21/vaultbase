@@ -51,8 +51,9 @@ function latest(chain_key, types, extra = '') {
 /** Decide parent/base for a new backup. May promote incremental/differential to full. */
 export function resolveChain(ck, backupType) {
   if (backupType === 'full' || backupType === 'snapshot') return { backupType, parent: null, base: null };
-  const base = latest(ck, ['full']);
-  if (!base) return { backupType: 'full', promoted: true, parent: null, base: null };
+  const barrier = q.get('SELECT at FROM chain_barriers WHERE chain_key = ?', ck)?.at;
+  const base = latest(ck, ['full'], barrier ? `AND created_at > '${barrier.replace(/'/g, '')}'` : '');
+  if (!base) return { backupType: 'full', promoted: true, reason: barrier ? 'restored' : 'no-full', parent: null, base: null };
   if (backupType === 'differential') return { backupType, parent: base, base };
   const parent = repo.query('snapshots', `SELECT * FROM snapshots WHERE chain_key = ? AND status = 'completed' AND (id = ? OR base_id = ?) ORDER BY created_at DESC LIMIT 1`, ck, base.id, base.id)[0] || base;
   return { backupType, parent, base };
@@ -115,7 +116,9 @@ export function buildBackupPayload(job, forAgent = false) {
   const snap = repo.get('snapshots', job.snapshot_id);
   const r = resolveChain(snap.chain_key, snap.backup_type);
   const patch = { backup_type: r.backupType, parent_id: r.parent?.id || null, base_id: r.base?.id || null };
-  if (r.promoted) jobLog(job.id, 'warn', `No completed full backup in this chain yet: running a full backup instead of ${snap.backup_type}`);
+  if (r.promoted) jobLog(job.id, 'warn', r.reason === 'restored'
+    ? `The database was restored since the last full backup, so its log chain starts over: running a full backup instead of ${snap.backup_type}`
+    : `No completed full backup in this chain yet: running a full backup instead of ${snap.backup_type}`);
   repo.update('snapshots', snap.id, { ...patch, status: 'running' });
   const settings = getSettings(plan.org_id);
   const volumes = (plan.volume_ids || []).map(volumeWithSecrets).filter(Boolean);
@@ -155,11 +158,15 @@ export function buildRestorePayload(job, forAgent = false) {
   const server = repo.get('servers', target_server_id);
   if (!server) throw new Error('Target server no longer exists');
   if (pitr) {
-    const r = resolvePitr(job.org_id, pitr.server_id, pitr.database, pitr.target_time);
+    let r = resolvePitr(job.org_id, pitr.server_id, pitr.database, pitr.target_time);
+    // "Capture latest changes first": when no log reaches the chosen moment, the backup taken just now is the closest state.
+    const captured = job.payload.wait_for ? repo.get('jobs', job.payload.wait_for)?.snapshot_id : null;
+    const cap = captured ? repo.get('snapshots', captured) : null;
+    if (cap?.status === 'completed' && r?.mode !== 'log') r = { snapshot: cap, mode: 'captured', stop_at: null };
     if (!r) throw new Error(`No backup of ${pitr.database} reaches back to ${new Date(pitr.target_time).toISOString()}`);
     snapshot_id = r.snapshot.id;
     options = { ...options, ...(r.stop_at ? { stop_at: r.stop_at } : {}) };
-    jobLog(job.id, 'info', r.mode === 'log'
+    jobLog(job.id, 'info', r.mode === 'captured' ? `Point in time ${new Date(pitr.target_time).toISOString()}: restoring the backup captured just now (${r.snapshot.backup_type} ${r.snapshot.created_at})` : r.mode === 'log'
       ? `Point in time ${new Date(pitr.target_time).toISOString()}: replaying the chain up to ${r.snapshot.backup_type} ${r.snapshot.created_at} and stopping inside its log`
       : `Point in time ${new Date(pitr.target_time).toISOString()}: no engine log covers it, using the closest earlier restore point (${r.snapshot.backup_type} ${r.snapshot.created_at})`);
     repo.update('jobs', job.id, { snapshot_id });
@@ -379,6 +386,14 @@ export function failJob(job, err, { cancelled = false } = {}) {
 }
 
 export function finalizeRestore(job, result) {
+  // Restoring over the source of a native chain forks its history (new SQL Server recovery fork, rewritten binlog/oplog):
+  // later logs no longer apply on top of the old full, so the next backup of those chains is promoted to a full.
+  const { target_server_id: sid, target_database: tdb } = job.payload || {};
+  if (sid && tdb) {
+    for (const plan of repo.all('plans', { server_id: sid }).filter((p) => p.strategy === 'native' && (p.databases || []).includes(tdb))) {
+      q.run('INSERT INTO chain_barriers (chain_key, at) VALUES (?, ?) ON CONFLICT(chain_key) DO UPDATE SET at = excluded.at', chainKey(plan.id, tdb, 'native', 'incremental'), now());
+    }
+  }
   repo.update('jobs', job.id, { status: 'completed', result, progress: 1, finished_at: now() });
   events.emit('job', { id: job.id, status: 'completed' });
   if (getSettings(job.org_id).notify_on_success) notify(job.org_id, 'restore_succeeded', { body: `${job.title} completed.`, action_url: `${config.appUrl}/#/jobs/${job.id}` });
