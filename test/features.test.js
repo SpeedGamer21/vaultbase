@@ -11,6 +11,7 @@ import {
   maskSql, maskMongo, compare, globToRegex,
 } from '../src/backup/filters.js';
 import { linearForecast, reconstructSeries } from '../src/forecast.js';
+import { stopsInside, restorableElsewhere } from '../src/jobs/pitr-rules.js';
 import { Throttle, rateOf } from '../src/storage/throttle.js';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-feat-'));
@@ -183,4 +184,26 @@ test('upload throttle holds the rate and keeps bytes intact', async () => {
   const ms = Date.now() - t0;
   assert.deepEqual(Buffer.concat(chunks), data);
   assert.ok(ms >= 250, `300 KiB at 1 MiB/s should take ~290 ms, took ${ms}`);
+});
+
+test('postgres masking hashes any text, backslashes included', () => {
+  const sql = maskSql('postgres', { table: 'public.users', column: 'email', method: 'hash' });
+  assert.match(sql, /convert_to\(CAST\("email" AS text\), 'UTF8'\)/);
+  assert.doesNotMatch(sql, /::bytea/, 'text::bytea parses backslash escapes and fails on values like a\\b');
+});
+
+test('point-in-time restores only stop inside artifacts that support it', () => {
+  assert.equal(stopsInside({ backup_type: 'incremental', meta: { format: 'mssql-native', kind: 'log' } }), true);
+  assert.equal(stopsInside({ backup_type: 'differential', meta: { format: 'mssql-native', kind: 'differential' } }), false);
+  assert.equal(stopsInside({ backup_type: 'differential', meta: { format: 'mysql-binlog' } }), true);
+  assert.equal(stopsInside({ backup_type: 'incremental', meta: { format: 'mongo-oplog' } }), true);
+  assert.equal(stopsInside({ backup_type: 'full', meta: {} }), false);
+});
+
+test('drills only pick restore points that restore under another name', () => {
+  assert.equal(restorableElsewhere({ method: 'native', backup_type: 'incremental', meta: {} }, true), false, 'binlog/oplog slices name the source database');
+  assert.equal(restorableElsewhere({ method: 'native', backup_type: 'full', meta: {} }, true), true);
+  assert.equal(restorableElsewhere({ method: 'native', backup_type: 'incremental', meta: { format: 'mssql-native', kind: 'log' } }, false), true, 'SQL Server moves files on restore');
+  assert.equal(restorableElsewhere({ method: 'delta', backup_type: 'incremental', meta: {} }, true), true);
+  assert.equal(restorableElsewhere({ method: 'snapshot', backup_type: 'snapshot', meta: { format: 'pg-physical' } }, false), false);
 });

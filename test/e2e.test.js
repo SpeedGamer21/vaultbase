@@ -367,3 +367,62 @@ test('storage forecast and Prometheus metrics', async () => {
   const g = await fetch(BASE + '/metrics', { headers: { authorization: 'Bearer test-metrics-token' } });
   assert.equal(g.status, 200, 'METRICS_TOKEN works too');
 });
+
+// ---------------------------------------------------------------- regressions found in review
+test('redis drills reject a tables check (redis has no tables)', async () => {
+  const r = await api('POST', '/api/v1/database-servers', { name: 'Cache', type: 'redis', host: '127.0.0.1', port: 6399, format: 'logical' });
+  assert.equal(r.status, 201, JSON.stringify(r.data));
+  const body = { name: 'cache drill', source_server_id: r.data.id, source_database: 'db0', target_server_id: r.data.id, target_database: 'db9' };
+  const bad = await api('POST', '/api/v1/drills', { ...body, checks: [{ kind: 'min_tables', value: 1 }] });
+  assert.equal(bad.status, 422);
+  assert.match(bad.data.error, /no tables/);
+  const good = await api('POST', '/api/v1/drills', { ...body, checks: [{ kind: 'query', sql: 'DBSIZE', op: '>', value: 0 }] });
+  assert.equal(good.status, 201, JSON.stringify(good.data));
+  await api('DELETE', `/api/v1/drills/${good.data.id}`);
+  await api('DELETE', `/api/v1/database-servers/${r.data.id}`);
+});
+
+test('self-healing rewrites a missing copy only on the volume it went missing from', async () => {
+  const aDir = path.join(root, 'vol-a'), bDir = path.join(root, 'vol-b');
+  const va = (await api('POST', '/api/v1/volumes', { name: 'Vol A', type: 'local', path: aDir })).data;
+  const vb = (await api('POST', '/api/v1/volumes', { name: 'Vol B', type: 'local', path: bDir })).data;
+  const s1 = await run('snapshot'), s2 = await run('snapshot');
+  assert.equal((await waitJob((await api('POST', '/api/v1/snapshots-copy', { ids: [s1.id], volume_id: va.id })).data.id)).status, 'completed');
+  assert.equal((await waitJob((await api('POST', '/api/v1/snapshots-copy', { ids: [s2.id], volume_id: vb.id })).data.id)).status, 'completed');
+  const p1 = s1.copies[0].path, p2 = s2.copies[0].path;
+  fs.rmSync(path.join(volDir, p1)); // s1 lives on primary + A: lose the primary copy
+  fs.rmSync(path.join(bDir, p2)); //   s2 lives on primary + B: lose the B copy
+  await waitJob((await api('POST', '/api/v1/verify-files')).data.id);
+  let healed = false;
+  for (let i = 0; i < 120 && !healed; i++) { healed = fs.existsSync(path.join(volDir, p1)) && fs.existsSync(path.join(bDir, p2)); if (!healed) await sleep(250); }
+  assert.ok(healed, 'both missing copies were rewritten');
+  await sleep(1000);
+  const vols = async (id) => (await api('GET', `/api/v1/snapshots/${id}`)).data.copies.map((c) => c.volume_id).sort();
+  assert.deepEqual(await vols(s1.id), [volumeId, va.id].sort(), 's1 was not spread to volume B');
+  assert.deepEqual(await vols(s2.id), [volumeId, vb.id].sort(), 's2 was not spread to volume A');
+  assert.equal(fs.existsSync(path.join(bDir, p1)), false);
+  assert.equal(fs.existsSync(path.join(aDir, p2)), false);
+});
+
+test('an immutable backup keeps its chain through deletes and retention', async () => {
+  const full = await run('full');
+  seed(50, 30000);
+  const inc = await run('incremental');
+  assert.equal(inc.parent_id, full.id);
+  // Object Lock on a local volume is not possible: mark the incremental's copy as locked the way an S3 upload would.
+  const meta = new DatabaseSync(path.join(root, 'data', 'vaultbase.sqlite'), { timeout: 5000 });
+  meta.prepare('UPDATE snapshot_copies SET immutable_until = ? WHERE snapshot_id = ?').run(new Date(Date.now() + 86400000).toISOString(), inc.id);
+  meta.close();
+  const del = await api('DELETE', `/api/v1/snapshots/${full.id}?cascade=true`);
+  assert.equal(del.status, 202);
+  assert.equal(del.data.queued, 0, 'the base of an immutable incremental is not deleted');
+  assert.equal(del.data.skipped, 2);
+  // retention: keep only the newest restore point, yet the immutable incremental and its full survive
+  assert.equal((await api('PATCH', `/api/v1/backup-plans/${planId}`, { retention: { mode: 'count', count: 1 } })).status, 200);
+  const newest = await run('full');
+  for (let i = 0; i < 40; i++) { const j = (await api('GET', '/api/v1/jobs?kind=delete_snapshots&status=running')).data; if (!j?.data?.length) break; await sleep(250); }
+  await sleep(500);
+  for (const id of [full.id, inc.id, newest.id]) assert.equal((await api('GET', `/api/v1/snapshots/${id}`)).status, 200, `${id} kept`);
+  const target = path.join(root, 'from-immutable.db');
+  assert.equal((await restoreJob(inc.id, { target_server_id: serverId, target_database: target })).status, 'completed', 'the immutable incremental still restores');
+});

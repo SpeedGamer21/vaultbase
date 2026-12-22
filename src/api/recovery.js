@@ -5,7 +5,7 @@ import { DB_TYPES, MASK_METHODS, CHECK_KINDS } from '../schemas.js';
 import { CHECK_OPS } from '../backup/filters.js';
 import { parseList } from '../drivers/common.js';
 import {
-  enqueueDrill, enqueuePitrRestore, enqueueBackup, enqueueReplicate, pitrWindows, resolvePitr, latestRestorePoint, events,
+  enqueueDrill, enqueuePitrRestore, enqueueBackup, enqueueReplicate, pitrWindows, resolvePitr, drillRestorePoint, events,
 } from '../jobs/service.js';
 import { reloadSchedules, validateCron, nextRuns } from '../jobs/scheduler.js';
 import { docRouter, owned, httpError } from './util.js';
@@ -42,6 +42,7 @@ function cleanChecks(type, checks = []) {
   const def = DB_TYPES[type] || {};
   return (checks || []).map((c) => {
     if (!CHECK_KINDS[c.kind]) throw httpError(422, `Unknown check ${c.kind}`);
+    if (c.kind === 'min_tables' && def.tables === false) throw httpError(422, `${def.label} has no tables: use a query check such as DBSIZE`);
     if (c.kind === 'query') {
       if (!def.check) throw httpError(422, `${def.label} has no query checks: use table and age checks`);
       if (!String(c.sql || '').trim()) throw httpError(422, 'Query checks need a query');
@@ -95,7 +96,7 @@ export function recoveryRoutes(docs) {
   });
   d.post('/:id/run', { summary: 'Run a restore drill now', ability: 'operate-restores' }, can('operate-restores'), (req, res) => {
     const drill = owned('drills', req);
-    if (!latestRestorePoint(drill.source_server_id, drill.source_database)) throw httpError(422, 'No completed backup of the source database yet');
+    if (!drillRestorePoint(drill)) throw httpError(422, 'No completed backup of the source database can be restored into the drill target yet');
     const job = enqueueDrill(drill, { userId: req.user.id });
     events.emit('enqueue'); audit(req, 'drill.run', drill.id);
     res.status(202).json(job);

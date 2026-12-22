@@ -1161,8 +1161,8 @@ function checksEditor(checks = [], engineType) {
   const def = S.meta.db_types[engineType] || {};
   const rows = h('div', { class: 'stack', style: { gap: '6px' } });
   const ph = def.check === 'js' ? 'orders.countDocuments({"status": "paid"})' : def.check === 'command' ? 'DBSIZE' : 'SELECT COUNT(*) FROM orders';
-  const add = (c = { kind: 'min_tables', value: 1 }) => {
-    const kinds = Object.entries(S.meta.check_kinds).filter(([k]) => k !== 'query' || def.check);
+  const add = (c = { kind: def.tables === false ? 'max_age_hours' : 'min_tables', value: def.tables === false ? 26 : 1 }) => {
+    const kinds = Object.entries(S.meta.check_kinds).filter(([k]) => (k !== 'query' || def.check) && (k !== 'min_tables' || def.tables !== false));
     const kind = select(kinds, c.kind, { 'aria-label': 'Check', style: { width: '280px' } });
     const n = h('input', { type: 'number', min: 0, value: c.kind === 'query' ? 1 : c.value ?? 1, 'aria-label': 'N', style: { width: '90px' } });
     const sql = h('input', { value: c.sql || '', placeholder: ph, class: 'mono', 'aria-label': 'Query', style: { width: '320px' } });
@@ -1175,7 +1175,7 @@ function checksEditor(checks = [], engineType) {
     row.collect = () => (kind.value === 'query' ? { kind: 'query', sql: sql.value.trim(), op: op.value, value: val.value } : { kind: kind.value, value: Number(n.value) });
     rows.append(row);
   };
-  (checks.length ? checks : [{ kind: 'min_tables', value: 1 }, { kind: 'max_age_hours', value: 26 }]).forEach(add);
+  (checks.length ? checks : [def.tables === false ? { kind: 'query', sql: 'DBSIZE', op: '>', value: 0 } : { kind: 'min_tables', value: 1 }, { kind: 'max_age_hours', value: 26 }]).forEach(add);
   return {
     el: h('div', { class: 'stack', style: { gap: '8px' } }, rows, h('div', h('button', { class: 'sm', type: 'button', onclick: () => add() }, icon('plus'), 'Add check')),
       h('div', { class: 'help' }, def.check === 'js' ? 'MongoDB query checks use collection.countDocuments({JSON filter}) or collection.estimatedDocumentCount().' : def.check === 'command' ? 'Redis checks run one read-only command (DBSIZE, EXISTS key, HLEN key…).' : 'Query checks must be read-only; the first value of the first row is compared.')),

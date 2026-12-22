@@ -82,8 +82,11 @@ export function backupRoutes(docs) {
     deps.forEach((d) => all.add(d));
     const rows = [...all].map((id) => repo.get('snapshots', id, { org_id: req.org.id })).filter(Boolean);
     const blocked = (r) => r.locked || ['running', 'pending'].includes(r.status) || !!immutableUntil(r.id);
-    const skipped = rows.filter(blocked).length;
-    const target = rows.filter((r) => !blocked(r)).map((r) => r.id);
+    // A kept backup (locked, running, immutable) still needs every artifact below it in its chain.
+    const kept = new Set();
+    for (const r of rows.filter(blocked)) { try { requiredChain(r).forEach((x) => kept.add(x.id)); } catch { kept.add(r.id); } }
+    const target = rows.filter((r) => !kept.has(r.id) && !blocked(r)).map((r) => r.id);
+    const skipped = rows.length - target.length;
     target.forEach((id) => repo.update('snapshots', id, { status: 'deleting' }));
     const job = target.length ? enqueueSystem('delete_snapshots', req.org.id, { ids: target }, `Delete ${target.length} backup(s)`) : null;
     events.emit('enqueue');

@@ -190,7 +190,7 @@ const MASK_DIALECTS = {
   },
   postgres: {
     id: (s) => s.split('.').map((p) => '"' + p.replace(/"/g, '""') + '"').join('.'),
-    h: (c) => `encode(sha256(CAST(${c} AS text)::bytea), 'hex')`,
+    h: (c) => `encode(sha256(convert_to(CAST(${c} AS text), 'UTF8')), 'hex')`,
     cat: (...a) => a.join(' || '), left: (x, n) => `left(${x}, ${n})`, upper: (x) => `upper(${x})`,
   },
   sqlite: {

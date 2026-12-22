@@ -2,6 +2,7 @@ import { config } from '../config.js';
 import { repo, q, now, tx, getSettings } from '../db.js';
 import { ulid } from '../crypto.js';
 import { driverFor } from '../drivers/index.js';
+import { stopsInside, restorableElsewhere } from './pitr-rules.js';
 import { storageFor } from '../storage/index.js';
 import { notify } from '../notify.js';
 import { DB_TYPES } from '../schemas.js';
@@ -198,7 +199,7 @@ export function resolvePitr(orgId, serverId, database, targetMs) {
   if (win) {
     const members = repo.query('snapshots', "SELECT * FROM snapshots WHERE (id = ? OR base_id = ?) AND status = 'completed'", win.full_id, win.full_id)
       .map((r) => ({ r, to: tsOf(r.meta?.pitr_to) ?? tsOf(r.completed_at || r.created_at) }))
-      .filter((x) => x.to >= T).sort((a, b) => a.to - b.to || (a.r.backup_type === 'full' ? -1 : 1));
+      .filter((x) => x.to >= T && (x.r.backup_type === 'full' || stopsInside(x.r))).sort((a, b) => a.to - b.to || (a.r.backup_type === 'full' ? -1 : 1));
     if (members.length) {
       const snap = members[0].r;
       return { snapshot: snap, mode: snap.backup_type === 'full' ? 'point' : 'log', stop_at: snap.backup_type === 'full' ? null : T };
@@ -230,11 +231,17 @@ export function jobBlocked(job) {
 }
 
 // ---------- restore drills ----------
-export function latestRestorePoint(serverId, database) {
-  // Physical cluster images (pg_basebackup, xtrabackup) restore into a data directory, not a live server: skip them.
-  const rows = repo.query('snapshots', "SELECT * FROM snapshots WHERE server_id = ? AND database_name = ? AND status = 'completed' AND file_missing = 0 ORDER BY created_at DESC LIMIT 50", serverId, database);
-  return rows.find((r) => !['pg-physical', 'physical'].includes(r.meta?.format)) || null;
+/**
+ * Newest restore point of a database that a drill can restore into its scratch target. Physical images rebuild a data
+ * directory, and native MySQL/MongoDB chains only replay under the original name, so those are passed over.
+ */
+export function latestRestorePoint(serverId, database, { renamed = true } = {}) {
+  const server = repo.get('servers', serverId);
+  const sameName = renamed && !!(server && driverFor(server.type).native?.requiresSameName);
+  const rows = repo.query('snapshots', "SELECT * FROM snapshots WHERE server_id = ? AND database_name = ? AND status = 'completed' AND file_missing = 0 ORDER BY created_at DESC LIMIT 200", serverId, database);
+  return rows.find((r) => restorableElsewhere(r, sameName)) || null;
 }
+export const drillRestorePoint = (drill) => latestRestorePoint(drill.source_server_id, drill.source_database, { renamed: drill.source_database !== drill.target_database });
 
 export function enqueueDrill(drill, { userId = null, trigger = 'manual' } = {}) {
   const target = repo.get('servers', drill.target_server_id);
@@ -251,8 +258,8 @@ export function buildDrillPayload(job, forAgent = false) {
   if (!drill) throw new Error('Drill was deleted');
   const server = repo.get('servers', drill.target_server_id);
   if (!server) throw new Error('Drill target server no longer exists');
-  const snap = latestRestorePoint(drill.source_server_id, drill.source_database);
-  if (!snap) throw new Error('No completed backup of the source database to drill');
+  const snap = drillRestorePoint(drill);
+  if (!snap) throw new Error('No completed backup of the source database can be restored into the drill target');
   repo.update('jobs', job.id, { snapshot_id: snap.id });
   jobLog(job.id, 'info', `Drilling ${snap.backup_type} restore point from ${snap.created_at} into ${server.name} / ${drill.target_database}`);
   const options = { drop: true, ...(drill.options?.mask?.length ? { mask: drill.options.mask } : {}) };
@@ -443,7 +450,8 @@ export async function applyRetention(planId, database) {
   const points = all.filter((s) => s.status === 'completed' && s.backup_type !== 'snapshot');
   const keepPoints = pointsToKeep(points, policy);
   const needed = new Set();
-  for (const p of points) if (keepPoints.has(p.id) || p.locked) { try { requiredChain(p).forEach((x) => needed.add(x.id)); } catch { needed.add(p.id); } }
+  // Locked and immutable (Object Lock) restore points keep their whole chain: deleting a base would orphan them.
+  for (const p of points) if (keepPoints.has(p.id) || p.locked || immutableUntil(p.id)) { try { requiredChain(p).forEach((x) => needed.add(x.id)); } catch { needed.add(p.id); } }
   for (const p of points) if (!needed.has(p.id)) doomed.add(p.id);
   // snapshots: keep newest N (0 = forever)
   const snapKeep = Number(policy.snapshots_keep ?? 0);
@@ -526,8 +534,13 @@ export async function verifyFiles(orgId, log = () => {}) {
   // Self-healing: a copy that vanished from one volume is rewritten from a copy that still exists.
   const repair = q.all("SELECT DISTINCT c.snapshot_id sid, c.volume_id vid FROM snapshot_copies c JOIN snapshots s ON s.id = c.snapshot_id WHERE s.org_id = ? AND s.status = 'completed' AND c.status = 'missing' AND c.volume_id IS NOT NULL AND EXISTS (SELECT 1 FROM snapshot_copies o WHERE o.snapshot_id = c.snapshot_id AND o.status = 'uploaded')", orgId);
   if (repair.length) {
-    const j = enqueueReplicate(orgId, [...new Set(repair.map((r) => r.sid))], [...new Set(repair.map((r) => r.vid))], `Repair ${repair.length} missing copy(ies)`);
-    log('info', `Queued repair of ${repair.length} missing copy(ies) from surviving copies (job ${j.id})`);
+    // One job per volume: a job copies every listed backup to every listed volume, and a backup must only be
+    // rewritten where it went missing (never spread to volumes it was not on).
+    for (const vid of new Set(repair.map((r) => r.vid))) {
+      const sids = repair.filter((r) => r.vid === vid).map((r) => r.sid);
+      const j = enqueueReplicate(orgId, sids, [vid], `Repair ${sids.length} missing copy(ies) on "${repo.get('volumes', vid)?.name || vid}"`);
+      log('info', `Queued repair of ${sids.length} missing copy(ies) from surviving copies (job ${j.id})`);
+    }
     events.emit('enqueue');
   }
   if (missing.length) {

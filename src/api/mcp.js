@@ -2,7 +2,7 @@
 import express from 'express';
 import { repo, q, audit } from '../db.js';
 import { config } from '../config.js';
-import { enqueueBackup, enqueueRestore, enqueueDrill, enqueuePitrRestore, pitrWindows, resolvePitr, latestRestorePoint, events, requiredChain } from '../jobs/service.js';
+import { enqueueBackup, enqueueRestore, enqueueDrill, enqueuePitrRestore, pitrWindows, resolvePitr, drillRestorePoint, events, requiredChain } from '../jobs/service.js';
 import { cleanRestoreOptions } from './recovery.js';
 import { forecastOf } from './backups.js';
 import { serializeServer } from './util.js';
@@ -59,7 +59,7 @@ async function callTool(req, name, args = {}) {
       need(req, 'operate-restores');
       const drill = repo.get('drills', args.drill_id, { org_id: org });
       if (!drill) throw new Error('Drill not found');
-      if (!latestRestorePoint(drill.source_server_id, drill.source_database)) throw new Error('No completed backup of the source database yet');
+      if (!drillRestorePoint(drill)) throw new Error('No completed backup of the source database can be restored into the drill target yet');
       const job = enqueueDrill(drill, { userId: req.user.id, trigger: 'mcp' });
       events.emit('enqueue'); audit(req, 'mcp.run_drill', drill.id);
       return { job_id: job.id, title: job.title };

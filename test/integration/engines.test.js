@@ -231,6 +231,13 @@ for (const name of ['mysql', 'mariadb', 'mongodb', 'mssql']) {
     ok(await restore(inc2.id, sid, db), `${name} native chain restore`);
     assert.equal(e.count(db), 1300);
 
+    // a drill restores under a scratch name: it must pick a restore point that can be restored there
+    const dr = await api('POST', '/api/v1/drills', { name: `${name} native drill`, source_server_id: sid, source_database: db, target_server_id: sid, target_database: 'native_drill', checks: [{ kind: 'min_tables', value: 1 }] });
+    assert.equal(dr.status, 201, JSON.stringify(dr.data));
+    const dj = await waitJob((await api('POST', `/api/v1/drills/${dr.data.id}/run`)).data.id);
+    ok(dj, `${name} drill of a native plan`);
+    assert.equal(dj.result.passed, true, JSON.stringify(dj.result));
+
     if (!e.pitr) return;
     const info = await api('GET', `/api/v1/pitr?server_id=${sid}&database=${db}`);
     assert.ok(info.data.windows.length >= 1, JSON.stringify(info.data));
@@ -284,6 +291,9 @@ for (const name of ['mysql', 'postgres', 'mongodb']) {
   test(`${name}: table-level restore (replace and side by side) and masking`, { skip: !want(name) }, async () => {
     const e = E[name]; const db = 'sel_app';
     e.create(db); e.seed(db, 400);
+    // a value with a backslash: PostgreSQL's text::bytea would read it as an escape and fail the masking
+    if (name === 'postgres') e.sql(db, "UPDATE items SET email = 'odd\\name@corp.test' WHERE id = 7");
+    if (name === 'mysql') e.sql(db, "UPDATE items SET email = 'odd\\\\name@corp.test' WHERE id = 7");
     const planId = await plan(name, 'delta', { databases: [db] });
     const full = await backup(planId, 'full');
     const sid = await server(name);

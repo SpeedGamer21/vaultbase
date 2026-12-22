@@ -97,7 +97,7 @@ export const DB_TYPES = {
       f('format', 'Backup format', 'select', { option: true, options: ['rdb', 'logical'], default: 'rdb', help: 'rdb = redis-cli --rdb (download only). logical = DUMP/RESTORE stream (restorable from the UI).' }),
       f('tls', 'Use TLS', 'bool', { option: true })],
     native: [], snapshot: 'RDB snapshot (redis-cli --rdb).',
-    restore: 'logical', browse: false, pitr: false, selective: 'keys', mask: false, check: 'command',
+    restore: 'logical', browse: false, pitr: false, selective: 'keys', mask: false, check: 'command', tables: false,
   },
   valkey: {
     label: 'Valkey', defaultPort: 6379, fields: [...net(6379, ''),
@@ -105,7 +105,7 @@ export const DB_TYPES = {
       f('format', 'Backup format', 'select', { option: true, options: ['rdb', 'logical'], default: 'rdb' }),
       f('tls', 'Use TLS', 'bool', { option: true })],
     native: [], snapshot: 'RDB snapshot (valkey-cli/redis-cli --rdb).',
-    restore: 'logical', browse: false, pitr: false, selective: 'keys', mask: false, check: 'command',
+    restore: 'logical', browse: false, pitr: false, selective: 'keys', mask: false, check: 'command', tables: false,
   },
 };
 

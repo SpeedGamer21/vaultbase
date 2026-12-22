@@ -307,10 +307,10 @@ Add masking rules to a restore, scheduled restore or drill: table, column and a 
 
 | Method | Result |
 |---|---|
-| `email` | `user_<hash>@example.invalid`, stable for the same input |
+| `email` | `user_<hash>@example.invalid`: the same input gives the same address (MongoDB: derived from the document `_id`) |
 | `name` | `Person <hash>` |
-| `hash` | SHA-256 of the value (keeps uniqueness and joins) |
-| `redact` | `***` |
+| `hash` | SHA-256 of the value, which keeps uniqueness and joins (MongoDB 7+: its 64-bit hashed-index key) |
+| `redact` | `REDACTED` |
 | `null` | `NULL` |
 | `fixed` | a value you choose |
 
@@ -487,7 +487,8 @@ Unit tests cover chunk determinism and shift resistance, byte-exact delta recons
 - RDB files (Redis/Valkey) can't be loaded remotely. Use the `logical` format for backups you can restore from the UI.
 - Point-in-time recovery is second-accurate (binlog and oplog timestamps), and needs a native plan. Other engines restore the closest earlier backup.
 - Table-level restore of a native chain is not supported. Use a delta-strategy backup.
-- Masking runs SQL on the restored copy. Check the result before you hand a staging database to anyone.
+- Masking runs SQL on the restored copy. Check the result before you hand a staging database to anyone. A masked value longer than its column (a SHA-256 hash is 64 characters) fails on strict MySQL/SQL Server columns.
+- Drills restore under a scratch name, so for native MySQL/MariaDB and MongoDB plans they test the newest **full** backup (log slices only replay under the original name).
 - Delta incrementals save the most on larger databases. A database smaller than one chunk (about 256 KiB) is stored whole.
 
 ## License
