@@ -56,7 +56,7 @@ const mysqlLike = (type, port, client) => ({
   sql(db, q) { return sh(client, ['-h127.0.0.1', `-P${port}`, '-uroot', '-N', '-B', ...(db ? [db] : []), '-e', q], { env: { MYSQL_PWD: 'root' } }); },
   create(db) { this.sql(null, `DROP DATABASE IF EXISTS \`${db}\`; CREATE DATABASE \`${db}\``); this.sql(db, 'CREATE TABLE items (id INT PRIMARY KEY, name VARCHAR(100), email VARCHAR(200)); CREATE TABLE notes (id INT PRIMARY KEY, body TEXT)'); },
   seed(db, n, start = 0) {
-    this.sql(db, `${type === 'mysql' ? 'SET SESSION cte_max_recursion_depth = 1000000; ' : ''}INSERT INTO items (id, name, email) WITH RECURSIVE s(i) AS (SELECT ${start} UNION ALL SELECT i + 1 FROM s WHERE i < ${start + n - 1}) SELECT i, CONCAT('item ', i), CONCAT('person', i, '@corp.test') FROM s`);
+    this.sql(db, `${type === 'mysql' ? 'SET SESSION cte_max_recursion_depth = 1000000; ' : 'SET SESSION max_recursive_iterations = 1000000; '}INSERT INTO items (id, name, email) WITH RECURSIVE s(i) AS (SELECT ${start} UNION ALL SELECT i + 1 FROM s WHERE i < ${start + n - 1}) SELECT i, CONCAT('item ', i), CONCAT('person', i, '@corp.test') FROM s`);
   },
   count(db, t = 'items') { return lastNumber(this.sql(db, `SELECT COUNT(*) FROM \`${t}\``)); },
   sample(db) { return this.sql(db, 'SELECT email FROM items ORDER BY id LIMIT 1'); },

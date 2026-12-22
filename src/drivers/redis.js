@@ -63,10 +63,11 @@ function cliArgs(conn) {
   if (conn.options?.tls) a.push('--tls');
   return a;
 }
+const authEnv = (conn) => (conn.password ? { REDISCLI_AUTH: conn.password } : {});
 const dbIndex = (conn, db) => (/^db\d+$/.test(db) ? Number(db.slice(2)) : Number(conn.options?.db_index || 0));
 
 async function rdb(conn, out, ctx) {
-  await run(cli(conn), [...cliArgs(conn), '--rdb', '-'], { env: { REDISCLI_AUTH: conn.password || '' }, stdout: out, log: ctx.log, signal: ctx.signal });
+  await run(cli(conn), [...cliArgs(conn), '--rdb', '-'], { env: authEnv(conn), stdout: out, log: ctx.log, signal: ctx.signal });
   return { format: 'rdb' };
 }
 

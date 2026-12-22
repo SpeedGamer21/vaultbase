@@ -90,6 +90,7 @@ export default {
     const src = opts.source_database || db;
     const args = ['--archive', `--nsInclude=${src}.*`, `--nsFrom=${src}.*`, `--nsTo=${db}.*`];
     if (opts.drop !== false) args.push('--drop');
+    if (opts.preserve_uuid) args.push('--preserveUUID');
     if (opts.parallel) args.push('--numParallelCollections=4');
     await withConfig(conn, ctx, (cfg) => run(requireTool('mongorestore'), [cfg, ...args], { inputFile: file, log: ctx.log, signal: ctx.signal, mask: [conn.password] }));
   },
@@ -114,7 +115,8 @@ export default {
     },
     async restoreChain(conn, db, items, ctx, opts) {
       const [full, ...incs] = items;
-      await this.parent.restore(conn, db, full.file, ctx, opts);
+      // Oplog entries name collections by UUID: the base must keep the original UUIDs or the replay matches nothing.
+      await this.parent.restore(conn, db, full.file, ctx, { ...opts, drop: true, preserve_uuid: incs.length > 0 });
       for (const [i, it] of incs.entries()) {
         const empty = tmpDir(ctx, 'oplogdir');
         const limit = opts.stop_at && i === incs.length - 1 ? [`--oplogLimit=${Math.floor(Number(opts.stop_at) / 1000)}:0`] : [];

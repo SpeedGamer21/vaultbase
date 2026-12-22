@@ -41,7 +41,7 @@ jobs:
       - name: Start MinIO
         if: matrix.minio
         run: |
-          docker run -d --name vb-minio --network host -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin minio/minio server /data --address :9000
+          docker run -d --name vb-minio --network host -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin quay.io/minio/minio server /data --address :9000
           for i in $(seq 1 30); do curl -sf http://127.0.0.1:9000/minio/health/live && break; sleep 1; done
           echo "VB_IT_S3_ENDPOINT=http://127.0.0.1:9000" >> "$GITHUB_ENV"
       - name: Install sqlpackage

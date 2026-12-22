@@ -28,6 +28,8 @@ wait_for() { # wait_for <label> <command...>
 up() {
   local engines=("$@"); [ ${#engines[@]} -eq 0 ] && engines=("${ALL[@]}")
   mkdir -p /tmp/vb-mssql-share && chmod 777 /tmp/vb-mssql-share
+  # SQL Server (root in its container) writes backups there: a default ACL lets this user read and remove them.
+  command -v setfacl >/dev/null && setfacl -d -m "u:$(id -u):rwX" -m m::rwX /tmp/vb-mssql-share || true
   for e in "${engines[@]}"; do
     docker rm -f "vb-$e" >/dev/null 2>&1 || true
     case $e in
@@ -45,7 +47,10 @@ up() {
   for e in "${engines[@]}"; do
     case $e in
       mysql) wait_for mysql docker exec vb-mysql mysql -uroot -proot -h127.0.0.1 -P3306 -e 'SELECT 1'
-        for t in mysql mysqldump mysqlbinlog; do wrap vb-mysql $t $t; done ;;
+        for t in mysql mysqldump; do wrap vb-mysql $t $t; done
+        # The mysql:8.4 image has no mysqlbinlog: use the host's (GitHub runners ship MySQL 8.0 tools).
+        if docker exec vb-mysql sh -c 'command -v mysqlbinlog' >/dev/null 2>&1; then wrap vb-mysql mysqlbinlog mysqlbinlog
+        elif ! command -v mysqlbinlog >/dev/null; then sudo apt-get install -y -qq mysql-server-core-8.0 >/dev/null; fi ;;
       mariadb) wait_for mariadb docker exec vb-mariadb mariadb -uroot -proot -h127.0.0.1 -P3307 -e 'SELECT 1'
         for t in mariadb mariadb-dump mariadb-binlog; do wrap vb-mariadb $t $t; done ;;
       postgres) wait_for postgres docker exec -e PGPASSWORD=postgres vb-postgres psql -h 127.0.0.1 -U postgres -c 'SELECT 1'
