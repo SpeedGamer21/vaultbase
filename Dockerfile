@@ -13,11 +13,13 @@ RUN set -eux; \
     # MongoDB database tools + mongosh
     curl -fsSL https://www.mongodb.org/static/pgp/server-8.0.asc | gpg --dearmor -o /usr/share/keyrings/mongodb.gpg; \
     echo "deb [signed-by=/usr/share/keyrings/mongodb.gpg] https://repo.mongodb.org/apt/debian bookworm/mongodb-org/8.0 main" > /etc/apt/sources.list.d/mongodb.list; \
-    # Microsoft go-sqlcmd
+    # Microsoft sqlcmd (mssql-tools18 + ODBC driver 18; amd64 and arm64)
     curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor -o /usr/share/keyrings/microsoft.gpg; \
     echo "deb [signed-by=/usr/share/keyrings/microsoft.gpg] https://packages.microsoft.com/debian/12/prod bookworm main" > /etc/apt/sources.list.d/mssql.list; \
     apt-get update; \
-    apt-get install -y --no-install-recommends postgresql-client-16 postgresql-client-17 postgresql-client-18 mongodb-database-tools mongodb-mongosh sqlcmd; \
+    apt-get install -y --no-install-recommends postgresql-client-16 postgresql-client-17 postgresql-client-18 mongodb-database-tools mongodb-mongosh; \
+    ACCEPT_EULA=Y apt-get install -y --no-install-recommends msodbcsql18 mssql-tools18; \
+    ln -s /opt/mssql-tools18/bin/sqlcmd /usr/local/bin/sqlcmd; \
     # pg_combinebackup ships with the server package; keep only the binary
     apt-get install -y --no-install-recommends postgresql-18 || true; \
     # sqlpackage (SQL Server .dacpac/.bacpac)
