@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { run, which, formatCommand } from '../proc.js';
-import { splitFlags, parseList, parseCsv, tarDirInto, untar, tmpDir, rmrf } from './common.js';
+import { splitFlags, parseList, includedTables, parseCsv, tarDirInto, untar, tmpDir, rmrf } from './common.js';
 import { parseTocLine, splitTocSql, selectTocEntries, renamePgSqlFile, maskSql } from '../backup/filters.js';
 
 const isWin = process.platform === 'win32';
@@ -44,11 +44,25 @@ async function psql(conn, ctx, sql, db, extra = []) {
     { env: env(conn), log: ctx.log, signal: ctx.signal, mask: [conn.password] });
 }
 
+/** "schema.table" (as listTables returns it) → "schema"."table", matched literally by pg_dump -t. */
+export function pgTablePattern(name) {
+  const qq = (s) => '"' + s.replace(/"/g, '""') + '"';
+  const dot = name.indexOf('.');
+  return dot > 0 ? `${qq(name.slice(0, dot))}.${qq(name.slice(dot + 1))}` : qq(name);
+}
+
 async function dumpArgs(conn, db, opts) {
   const bin = pgBin('pg_dump');
   const major = await binMajor(bin);
   const args = [...conArgs(conn), '-d', db, '-Fc', '-Z0', '--no-owner', '--no-privileges', '--quote-all-identifiers'];
   for (const t of parseList(opts.exclude_tables)) args.push(major >= 16 ? `--exclude-table-and-children=${t}` : `--exclude-table=${t}`);
+  // Only these tables. Quoted so each name matches literally (no pattern characters); --strict-names fails the
+  // backup when one no longer exists instead of silently skipping it.
+  const only = includedTables(opts, db);
+  if (only) {
+    for (const t of only) args.push(`--table=${pgTablePattern(t)}`);
+    args.push('--strict-names');
+  }
   args.push(...splitFlags(opts.extra_flags));
   return { bin, args };
 }

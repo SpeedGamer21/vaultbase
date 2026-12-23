@@ -500,11 +500,76 @@ async function planForm(existing, serverId) {
   const manual = h('input', { placeholder: 'Add a database name or path, press Enter' });
   const drawDbs = (available = []) => {
     const all = [...new Set([...available, ...selected])];
-    dbList.replaceChildren(...(all.length ? all.map((d) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: selected.has(d), onchange: (e) => (e.target.checked ? selected.add(d) : selected.delete(d)) }), short(d))) : [h('span', { class: 'muted small' }, 'No databases selected')]));
+    dbList.replaceChildren(...(all.length ? all.map((d) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: selected.has(d), onchange: (e) => { if (e.target.checked) selected.add(d); else selected.delete(d); drawTables(); } }), short(d))) : [h('span', { class: 'muted small' }, 'No databases selected')]));
+    drawTables();
   };
   manual.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); if (manual.value.trim()) { selected.add(manual.value.trim()); manual.value = ''; drawDbs(); } } });
   const loadDbs = async () => { dbList.replaceChildren(h('span', { class: 'muted small' }, 'Loading…')); try { const d = await api.get(`/api/v1/database-servers/${serverSel.value}/databases`); if (!existing && !selected.size) d.forEach((x) => selected.add(x)); drawDbs(d); } catch (e) { drawDbs(); toast(e.message, 'error'); } };
-  serverSel.onchange = () => { selected = new Set(); loadDbs(); drawStrategy(); };
+  serverSel.onchange = () => { selected = new Set(); include.clear(); loadDbs(); drawStrategy(); };
+  // tables to back up, per database (MySQL, MariaDB, PostgreSQL): no entry = the whole database
+  const include = new Map(Object.entries(p.options?.include_tables || {}).map(([d, l]) => [d, new Set(l)]));
+  const tableLists = new Map();
+  const fetchTables = (db) => {
+    const k = serverSel.value + '\n' + db;
+    if (!tableLists.has(k)) tableLists.set(k, api.get(`/api/v1/database-servers/${serverSel.value}/tables?database=${encodeURIComponent(db)}`).catch((e) => { tableLists.delete(k); throw e; }));
+    return tableLists.get(k);
+  };
+  const tablesBox = h('div', { class: 'stack', style: { gap: '10px' } });
+  const tablesSection = h('fieldset', h('legend', 'Tables'),
+    h('div', { class: 'help' }, 'Back up whole databases, or choose the tables to include. A partial backup needs the delta strategy, and restoring it replaces only its own tables. Snapshots always copy everything. If a chosen table is later dropped or renamed, backups fail until the plan is updated. SQL Server: the backup still holds the structure of every table, and a restore stops rather than drop data if another table has changed since.'),
+    tablesBox);
+  const tablePanel = (db) => {
+    const group = 'tbl-' + Math.random().toString(36).slice(2);
+    const count = h('span', { class: 'muted small' });
+    const upd = () => { count.textContent = include.has(db) ? `${include.get(db).size} table(s) selected` : 'all tables'; };
+    const filter = h('input', { placeholder: 'Filter tables…', 'aria-label': `Filter tables of ${db}`, style: { width: '220px' } });
+    const list = h('div', { class: 'checks', style: { maxHeight: '220px', overflow: 'auto', padding: '4px 0' } });
+    let names = null;
+    const visible = () => { const f = filter.value.trim().toLowerCase(); return [...new Set([...(names || []), ...(include.get(db) || [])])].filter((t) => !f || t.toLowerCase().includes(f)); };
+    const drawList = () => {
+      const s = include.get(db) || new Set(); const shown = visible();
+      list.replaceChildren(...(shown.length ? shown.map((t) => h('label', { class: 'check mono small' },
+        h('input', { type: 'checkbox', checked: s.has(t), onchange: (e) => { if (e.target.checked) s.add(t); else s.delete(t); upd(); } }), t,
+        names && !names.includes(t) ? h('span', { class: 'badge warn', title: 'Not in the live database: the backup will fail until it exists again or is unticked' }, 'missing') : null))
+        : [h('span', { class: 'muted small' }, names && !names.length ? 'No tables in this database' : 'No table matches')]));
+    };
+    const load = async () => {
+      if (names) return drawList();
+      list.replaceChildren(h('span', { class: 'muted small' }, 'Loading tables…'));
+      try { names = await fetchTables(db); drawList(); } catch (e) { list.replaceChildren(h('span', { class: 'small', style: { color: 'var(--danger, #e66)' } }, 'Could not list tables: ' + e.message)); }
+    };
+    filter.addEventListener('input', drawList);
+    const bulk = (on) => (e) => { e.preventDefault(); const s = include.get(db); for (const t of visible()) { if (on) s.add(t); else s.delete(t); } drawList(); upd(); };
+    const picker = h('div', { class: 'stack', style: { gap: '6px', marginLeft: '24px', display: include.has(db) ? '' : 'none' } },
+      h('div', { class: 'row' }, filter, h('button', { class: 'sm', type: 'button', onclick: bulk(true) }, 'Select shown'), h('button', { class: 'sm ghost', type: 'button', onclick: bulk(false) }, 'Clear shown')),
+      list);
+    const allR = h('input', { type: 'radio', name: group, checked: !include.has(db), onchange: () => { include.delete(db); picker.style.display = 'none'; upd(); } });
+    const someR = h('input', { type: 'radio', name: group, checked: include.has(db), onchange: () => { if (!include.has(db)) include.set(db, new Set()); picker.style.display = ''; upd(); load(); } });
+    if (include.has(db)) load();
+    upd();
+    return h('div', { class: 'stack', style: { gap: '6px' } },
+      h('div', { class: 'row' }, h('strong', { class: 'small' }, short(db)), count),
+      h('div', { class: 'row' }, h('label', { class: 'check' }, allR, 'All tables'), h('label', { class: 'check' }, someR, 'Only the tables I choose')),
+      picker);
+  };
+  const tablesSupported = () => { const srv = servers.find((x) => x.id === serverSel.value); return !!S.meta.db_types[srv?.type]?.includeTables; };
+  const drawTables = () => {
+    tablesSection.style.display = tablesSupported() ? '' : 'none';
+    if (!tablesSupported()) return;
+    const dbs = [...selected];
+    tablesBox.replaceChildren(...(dbs.length ? dbs.map(tablePanel) : [h('span', { class: 'muted small' }, 'Select a database first')]));
+  };
+  const includeTables = () => {
+    if (!tablesSupported()) return null;
+    const out = {};
+    for (const db of selected) {
+      const s = include.get(db);
+      if (!s) continue;
+      if (!s.size) throw new Error(`Choose at least one table in "${short(db)}", or back up all its tables`);
+      out[db] = [...s];
+    }
+    return Object.keys(out).length ? out : null;
+  };
   // volumes
   const volChecks = volumes.map((v) => h('input', { type: 'checkbox', value: v.id, checked: p.volume_ids.includes(v.id) }));
   // compression / strategy
@@ -558,6 +623,7 @@ async function planForm(existing, serverId) {
   const body = h('div', { class: 'form' },
     h('div', { class: 'form-grid' }, field('Database server', serverSel), field('Plan name', name)),
     h('fieldset', h('legend', 'Databases'), dbList, h('div', { class: 'row' }, manual, h('button', { class: 'sm', onclick: (e) => { e.preventDefault(); loadDbs(); } }, 'Reload from server'))),
+    tablesSection,
     h('fieldset', h('legend', 'Storage'), h('div', { class: 'checks' }, volumes.map((v, i) => h('label', { class: 'check' }, volChecks[i], v.name, h('span', { class: 'muted small' }, `(${v.type})`)))),
       h('div', { class: 'help' }, 'Each backup is copied to every selected volume.'),
       h('details', { open: (p.replica_volume_ids || []).length ? true : null }, h('summary', 'Replica volumes (copied after the backup finishes)'),
@@ -574,7 +640,7 @@ async function planForm(existing, serverId) {
     h('details', h('summary', 'Advanced'), h('div', { class: 'form', style: { marginTop: '12px' } },
       field('Exclude tables', excl, 'Comma or newline separated (MySQL, MariaDB, PostgreSQL)'),
       field('Extra dump flags', flags, 'Appended to the dump command'),
-      h('div', h('button', { class: 'sm', onclick: async (e) => { e.preventDefault(); const r2 = await api.post(`/api/v1/database-servers/${serverSel.value}/preview`, { database: [...selected][0], options: { exclude_tables: excl.value, extra_flags: flags.value } }); preview.style.display = ''; preview.textContent = r2.command || r2.error; } }, 'Preview command')), preview,
+      h('div', h('button', { class: 'sm', onclick: async (e) => { e.preventDefault(); let only = null; try { only = includeTables(); } catch { /* preview the valid part */ } const r2 = await api.post(`/api/v1/database-servers/${serverSel.value}/preview`, { database: [...selected][0], options: { exclude_tables: excl.value, include_tables: only, extra_flags: flags.value } }); preview.style.display = ''; preview.textContent = r2.command || r2.error; } }, 'Preview command')), preview,
       h('div', { class: 'form-grid' }, field('Timeout (minutes)', timeout)), h('label', { class: 'check' }, enabled, 'Schedules enabled'))));
   drawStrategy();
   if (existing) drawDbs(); else loadDbs();
@@ -584,11 +650,12 @@ async function planForm(existing, serverId) {
       const mode = rmode.value; const n = (k) => Number(R[k].value || 0);
       const retention = mode === 'gfs' ? { mode, recent_hours: n('recent_hours'), daily: n('daily'), weekly: n('weekly'), monthly: n('monthly'), yearly: n('yearly'), snapshots_keep: n('snapshots_keep') }
         : mode === 'simple' ? { mode, days: n('days'), snapshots_keep: n('snapshots_keep') } : mode === 'count' ? { mode, count: n('count'), snapshots_keep: n('snapshots_keep') } : { mode, snapshots_keep: n('snapshots_keep') };
+      const include_tables = includeTables();
       const b = {
         server_id: serverSel.value, name: name.value || undefined, databases: [...selected], volume_ids: volChecks.filter((c) => c.checked).map((c) => c.value),
         replica_volume_ids: replicaChecks.filter((c) => c.checked).map((c) => c.value), replicate_existing: replExisting.checked,
         compression: comp.value, encrypted: enc.checked, strategy: strat.value, schedules: [...schedRows.children].map((x) => x.collect()),
-        retention, options: { exclude_tables: excl.value || undefined, extra_flags: flags.value || undefined, compression_level: level.disabled || level.value === '' ? null : Number(level.value) }, timeout_minutes: Number(timeout.value), enabled: enabled.checked,
+        retention, options: { exclude_tables: excl.value || undefined, include_tables, extra_flags: flags.value || undefined, compression_level: level.disabled || level.value === '' ? null : Number(level.value) }, timeout_minutes: Number(timeout.value), enabled: enabled.checked,
       };
       if (existing) await api.patch('/api/v1/backup-plans/' + existing.id, b); else await api.post('/api/v1/backup-plans', b);
       m.close(); toast('Plan saved', 'ok'); refresh();
@@ -707,7 +774,9 @@ async function restoreModal(sn) {
   const detail = await api.get('/api/v1/snapshots/' + sn.id);
   const tgt = select(servers.map((x) => [x.id, x.name + (x.id === sn.server_id ? ' (source)' : '')]), sn.server_id);
   const db = h('input', { value: sn.database_name });
-  const drop = h('input', { type: 'checkbox', checked: true });
+  const partial = (detail.meta || sn.meta)?.tables || null;
+  // A partial backup never drops the database: the engine replaces only the tables it holds.
+  const drop = h('input', { type: 'checkbox', checked: !partial, disabled: !!partial });
   const parallel = h('input', { type: 'checkbox' });
   const owner = h('input', { placeholder: 'optional role name' });
   const dataDir = h('input', { placeholder: '/restore/pgdata (empty dir on worker/agent)' });
@@ -722,6 +791,7 @@ async function restoreModal(sn) {
     h('div', { class: 'alert info' }, `${S.meta.backup_types[sn.backup_type].label} from ${new Date(sn.created_at).toLocaleString()} · chain of ${detail.chain.length} artifact(s), ${bytes(detail.restore_size)} to download`),
     h('div', { class: 'form-grid' }, field('Target server', tgt), field(sn.db_type === 'sqlite' ? 'Target file path' : 'Target database', db)),
     physical ? field('Target data directory', dataDir, 'Physical images are reconstructed into a directory; start a stopped server on it afterwards.') : null,
+    partial ? h('div', { class: 'alert info' }, `This backup holds ${partial.length} selected table(s): restoring it replaces only those tables and leaves the rest of the target database as it is.`) : null,
     h('label', { class: 'check' }, drop, 'Drop and recreate the target database first'),
     isPg && !physical ? h('label', { class: 'check' }, parallel, 'Parallel restore (pg_restore --jobs=4)') : null,
     isPg && !physical ? field('Transfer ownership to', owner) : null,

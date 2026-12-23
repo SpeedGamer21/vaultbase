@@ -97,6 +97,15 @@ test('create volume, server, plan', async () => {
   assert.ok(p.data.schedules[0].next);
   const bad = await api('POST', '/api/v1/backup-plans', { server_id: serverId, databases: [dbFile], volume_ids: [volumeId], strategy: 'native' });
   assert.equal(bad.status, 422);
+  // choosing tables is for MySQL, MariaDB and PostgreSQL; an empty choice means the whole database
+  const partial = await api('PATCH', `/api/v1/backup-plans/${planId}`, { options: { include_tables: { [dbFile]: ['items'] } } });
+  assert.equal(partial.status, 422, JSON.stringify(partial.data));
+  assert.match(partial.data.error, /only supported for MySQL, MariaDB, PostgreSQL and SQL Server/);
+  const whole = await api('PATCH', `/api/v1/backup-plans/${planId}`, { options: { include_tables: { [dbFile]: [] } } });
+  assert.equal(whole.status, 200, JSON.stringify(whole.data));
+  assert.equal(whole.data.options.include_tables, undefined);
+  const tables = await api('GET', `/api/v1/database-servers/${serverId}/tables?database=${encodeURIComponent(dbFile)}`);
+  assert.equal(tables.status, 200, 'plan editors can list tables');
 });
 
 async function run(type) {

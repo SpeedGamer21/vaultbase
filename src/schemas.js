@@ -43,7 +43,7 @@ export const DB_TYPES = {
       f('datadir', 'Local data directory (physical snapshots)', 'text', { option: true, help: 'Only when the worker/agent runs on the DB host: enables xtrabackup physical snapshots.' })],
     native: ['incremental', 'differential'], nativeNote: 'Binary log replay (requires log_bin and REPLICATION CLIENT/SLAVE privileges).',
     snapshot: 'xtrabackup (physical, needs datadir) or instance-wide consistent dump with binlog coordinates.',
-    restore: true, browse: true, excludeTables: true, pitr: 'binlog', selective: 'tables', mask: true, check: 'sql',
+    restore: true, browse: true, excludeTables: true, includeTables: true, pitr: 'binlog', selective: 'tables', mask: true, check: 'sql',
   },
   mariadb: {
     label: 'MariaDB', defaultPort: 3306, fields: [...net(3306, 'root'),
@@ -51,7 +51,7 @@ export const DB_TYPES = {
       f('datadir', 'Local data directory (physical snapshots)', 'text', { option: true, help: 'Enables mariadb-backup physical snapshots when the worker/agent runs on the DB host.' })],
     native: ['incremental', 'differential'], nativeNote: 'Binary log replay (requires log_bin).',
     snapshot: 'mariadb-backup (physical, needs datadir) or instance-wide consistent dump.',
-    restore: true, browse: true, excludeTables: true, pitr: 'binlog', selective: 'tables', mask: true, check: 'sql',
+    restore: true, browse: true, excludeTables: true, includeTables: true, pitr: 'binlog', selective: 'tables', mask: true, check: 'sql',
   },
   postgres: {
     label: 'PostgreSQL', defaultPort: 5432, fields: [...net(5432, 'postgres'),
@@ -59,7 +59,7 @@ export const DB_TYPES = {
       f('maintenance_db', 'Maintenance database', 'text', { option: true, default: 'postgres' })],
     native: ['incremental', 'differential'], nativeNote: 'Cluster-level pg_basebackup --incremental (PostgreSQL 17+, summarize_wal=on, REPLICATION role). Restored with pg_combinebackup into a data directory.',
     snapshot: 'pg_basebackup physical cluster image (tar).',
-    restore: true, browse: true, excludeTables: true, pitr: false, selective: 'tables', mask: true, check: 'sql',
+    restore: true, browse: true, excludeTables: true, includeTables: true, pitr: false, selective: 'tables', mask: true, check: 'sql',
   },
   mssql: {
     label: 'SQL Server', defaultPort: 1433, fields: [...net(1433, 'sa'),
@@ -68,7 +68,7 @@ export const DB_TYPES = {
       f('native_share_local_path', 'Native backup share — same folder as seen by Vaultbase', 'text', { option: true, placeholder: '/mnt/mssql-backup' })],
     native: ['incremental', 'differential'], nativeNote: 'BACKUP DATABASE … WITH DIFFERENTIAL and BACKUP LOG (FULL recovery model) through a shared folder.',
     snapshot: 'BACKUP DATABASE … WITH COPY_ONLY (via share) or sqlpackage .bacpac export.',
-    restore: true, browse: false, pitr: 'log', selective: false, mask: true, check: 'sql',
+    restore: true, browse: false, includeTables: true, pitr: 'log', selective: false, mask: true, check: 'sql',
   },
   mongodb: {
     label: 'MongoDB', defaultPort: 27017, fields: [...net(27017, ''),

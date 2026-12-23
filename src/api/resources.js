@@ -7,7 +7,7 @@ import { testVolume, storageFor } from '../storage/index.js';
 import { testSsh, generateKeyPair, fingerprint } from '../ssh.js';
 import { sendTo } from '../notify.js';
 import { enqueueBackup, enqueueReplicate, events } from '../jobs/service.js';
-import { readOnlySql } from '../drivers/common.js';
+import { readOnlySql, normalizeIncludedTables } from '../drivers/common.js';
 import { COMPRESSION_LEVELS } from '../backup/artifact.js';
 import { reloadSchedules, validateCron, nextRuns } from '../jobs/scheduler.js';
 import { docRouter, owned, httpError, serializeServer, serializeVolume, serializeChannel, serializeSsh, list, obj, objList } from './util.js';
@@ -95,7 +95,9 @@ export function resourcesRoutes(docs) {
     try { res.json(await withServerConn(server, (conn, ctx) => driverFor(server.type).listDatabases(conn, ctx))); }
     catch (e) { throw httpError(502, e.message); }
   });
-  s.get('/:id/tables', { summary: 'List tables of a database (data browser)', ability: 'use-adminer' }, can('use-adminer'), async (req, res) => {
+  // Data browser users, and plan editors choosing which tables to back up.
+  const canListTables = (req, res, next) => (['use-adminer', 'manage-database-servers'].some((a) => req.abilities?.includes(a)) ? next() : res.status(403).json({ error: 'Missing permission: use-adminer or manage-database-servers' }));
+  s.get('/:id/tables', { summary: 'List tables of a database (data browser, backup plan table selection)', ability: 'use-adminer or manage-database-servers' }, canListTables, async (req, res) => {
     const server = owned('servers', req); const d = driverFor(server.type);
     if (!d.listTables) throw httpError(422, 'Not supported for this engine');
     try { res.json(await withServerConn(server, (conn, ctx) => d.listTables(conn, String(req.query.database), ctx))); }
@@ -229,6 +231,13 @@ export function resourcesRoutes(docs) {
       validateCron(sc.cron);
     }
     if (row.options.exclude_tables && !def.excludeTables) throw httpError(422, 'Table exclusion is only supported for MySQL, MariaDB and PostgreSQL');
+    let only;
+    try { only = normalizeIncludedTables(row.options.include_tables, row.databases); } catch (e) { throw httpError(422, e.message); }
+    if (only) {
+      if (!def.includeTables) throw httpError(422, 'Choosing tables is only supported for MySQL, MariaDB, PostgreSQL and SQL Server');
+      if (row.strategy === 'native') throw httpError(422, 'Backing up only some tables needs the delta strategy: native engine logs always cover the whole database');
+      row.options.include_tables = only;
+    } else delete row.options.include_tables;
     return row;
   };
   const planOut = (x) => ({ ...x, schedules: (x.schedules || []).map((sc) => ({ ...sc, next: nextRuns(sc.cron, 1)[0] || null })) });

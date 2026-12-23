@@ -155,13 +155,13 @@ if [ "$WITH_CLIENTS" -eq 1 ]; then
   say "Installing database client tools from the distribution"
   if command -v apt-get >/dev/null; then
     apt-get update -qq
-    for p in sqlite3 redis-tools postgresql-client mariadb-client mariadb-backup firebird3.0-utils firebird-utils; do
+    for p in sqlite3 redis-tools postgresql-client mariadb-client mariadb-backup firebird3.0-utils firebird-utils smbclient; do
       DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$p" >/dev/null 2>&1 && echo "  + $p" || true
     done
   elif command -v dnf >/dev/null; then
-    for p in sqlite postgresql mariadb redis valkey; do dnf install -y -q "$p" >/dev/null 2>&1 && echo "  + $p" || true; done
+    for p in sqlite postgresql mariadb redis valkey samba-client; do dnf install -y -q "$p" >/dev/null 2>&1 && echo "  + $p" || true; done
   elif command -v zypper >/dev/null; then
-    for p in sqlite3 postgresql mariadb-client redis; do zypper -n -q install "$p" >/dev/null 2>&1 && echo "  + $p" || true; done
+    for p in sqlite3 postgresql mariadb-client redis samba-client; do zypper -n -q install "$p" >/dev/null 2>&1 && echo "  + $p" || true; done
   else
     echo "  unknown package manager: install the clients yourself"
   fi
