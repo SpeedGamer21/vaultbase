@@ -19,7 +19,8 @@ export function which(name) {
     }
     if (found) break;
   }
-  cache.set(name, found);
+  // Only cache hits: a tool installed while the server runs must be found without a restart.
+  if (found) cache.set(name, found);
   return found;
 }
 
