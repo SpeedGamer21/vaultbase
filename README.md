@@ -258,6 +258,15 @@ The server page lists its databases, plans and recent backups. **Browse data** o
 **Backup plans → New plan.** A plan defines *what*, *where*, *how*, *when* and *for how long*:
 
 1. **Databases**: tick the ones to back up (loaded from the server) or type names or paths.
+   **Tables** (MySQL/MariaDB/PostgreSQL/SQL Server): for each database, keep **All tables** or pick **Only the tables I choose**
+   from the live list (filter, select shown, clear shown). Partial backups:
+   - need the **Delta** strategy, because engine logs always cover the whole database. Snapshots also copy everything.
+   - restore by replacing only the tables they contain: the target database is never dropped, so its other tables are left as they are.
+   - fail if a chosen table no longer exists, so a renamed or dropped table can't be missed silently. Untick it in the plan.
+   - on SQL Server, the `.dacpac` holds every table's structure but only the chosen tables' data
+     (`ExtractAllTableData=false` plus one `TableData` per table). A restore also brings other tables' structure back to the
+     backup's. If that would lose data, for example a column added since the backup, the restore stops
+     (`BlockOnPossibleDataLoss=true`) and you can restore into a new database instead.
 2. **Storage**: one or more volumes (each backup is copied to all of them), plus compression (`gzip`, `zstd`, `none`) and optional **encryption**.
 3. **Strategy**:
    - **Delta (universal)**: works for every engine (see [below](#backup-types-explained)).

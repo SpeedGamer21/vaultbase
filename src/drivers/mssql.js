@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { run, requireTool, formatCommand } from '../proc.js';
-import { splitFlags, pipeFileInto, rmrf } from './common.js';
+import { splitFlags, includedTables, pipeFileInto, rmrf } from './common.js';
 import { ulid } from '../crypto.js';
 import { maskSql } from '../backup/filters.js';
 
@@ -18,12 +18,24 @@ async function sqlcmd(conn, ctx, query, db) {
 }
 const trust = (conn) => (conn.options?.trust_server_certificate !== false ? 'True' : 'False');
 
+/** "schema.table" (as listTables returns it) → [schema].[table], the TableData format of sqlpackage. */
+export function mssqlTableName(name) {
+  const dot = name.indexOf('.');
+  return dot > 0 ? `${qn(name.slice(0, dot))}.${qn(name.slice(dot + 1))}` : `[dbo].${qn(name)}`;
+}
+
+/** Extract data: every table, or only the plan's chosen tables (the schema of every object is always extracted). */
+function tableDataArgs(opts, db) {
+  const only = includedTables(opts, db);
+  return only ? ['/p:ExtractAllTableData=false', ...only.map((t) => `/p:TableData=${mssqlTableName(t)}`)] : ['/p:ExtractAllTableData=true'];
+}
+
 function sqlpackageArgs(conn, action, db, file, opts = {}) {
   const src = action === 'Extract' || action === 'Export';
   const p = src ? 'Source' : 'Target';
   return [`/Action:${action}`, `/${p}ServerName:${server(conn)}`, `/${p}DatabaseName:${db}`, `/${p}User:${conn.username}`, `/${p}Password:${conn.password || ''}`,
     `/${p}TrustServerCertificate:${trust(conn)}`, `/${src ? 'TargetFile' : 'SourceFile'}:${file}`,
-    ...(action === 'Extract' ? ['/p:ExtractAllTableData=true', '/p:VerifyExtraction=false', '/p:IgnoreUserLoginMappings=true'] : []),
+    ...(action === 'Extract' ? [...tableDataArgs(opts, db), '/p:VerifyExtraction=false', '/p:IgnoreUserLoginMappings=true'] : []),
     ...splitFlags(opts.extra_flags)];
 }
 
@@ -125,7 +137,12 @@ export default {
     } finally { rmrf(file); }
     return { format: 'dacpac' };
   },
-  async restore(conn, db, file, ctx, opts) {
+  async restore(conn, db, file, ctx, opts, meta = {}) {
+    // A partial backup carries every table's structure but only some tables' data. Publishing it overwrites those
+    // tables' data and leaves the other tables' rows alone, but it still aligns every table's structure with the
+    // backup: refuse anything that would lose data (e.g. a column added since) instead of dropping it.
+    const partial = !!meta.tables?.length;
+    if (partial && opts.drop !== false) throw new Error('A partial SQL Server backup must not drop the target database');
     if (opts.drop !== false) {
       ctx.log('info', `Dropping database ${db} if it exists`);
       await sqlcmd(conn, ctx, `IF DB_ID(${qs(db)}) IS NOT NULL BEGIN ALTER DATABASE ${qn(db)} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE ${qn(db)}; END`);
@@ -135,8 +152,13 @@ export default {
     try {
       const args = ext === 'bacpac'
         ? sqlpackageArgs(conn, 'Import', db, staged)
-        : [...sqlpackageArgs(conn, 'Publish', db, staged), '/p:CreateNewDatabase=' + (opts.drop !== false ? 'true' : 'false'), '/p:BlockOnPossibleDataLoss=false'];
-      await run(requireTool('sqlpackage'), args, { log: ctx.log, signal: ctx.signal, mask: [conn.password] });
+        : [...sqlpackageArgs(conn, 'Publish', db, staged), '/p:CreateNewDatabase=' + (opts.drop !== false ? 'true' : 'false'),
+          ...(partial ? ['/p:BlockOnPossibleDataLoss=true', '/p:DropObjectsNotInSource=false', '/p:IncludeTransactionalScripts=true'] : ['/p:BlockOnPossibleDataLoss=false'])];
+      if (partial) ctx.log('info', `Publishing ${meta.tables.length} table(s) of data; the structure of other tables is only changed where no data is lost`);
+      try { await run(requireTool('sqlpackage'), args, { log: ctx.log, signal: ctx.signal, mask: [conn.password] }); } catch (e) {
+        if (partial && /data loss/i.test(`${e.message} ${e.stderr || ''}`)) throw new Error(`The target database has changed since this backup (restoring it would lose data outside the backed-up tables), so the restore was stopped to keep that data. Restore into a new database instead. ${e.message}`);
+        throw e;
+      }
     } finally { rmrf(staged); }
   },
   native: {

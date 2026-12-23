@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { run, which, requireTool, formatCommand } from '../proc.js';
-import { splitFlags, parseList, sniffingWriter, parseTsv, tmpDir, rmrf, readOnlySql } from './common.js';
+import { splitFlags, parseList, includedTables, sniffingWriter, parseTsv, tmpDir, rmrf, readOnlySql } from './common.js';
 import { cutBinlogSql, filterMysqlDump, maskSql } from '../backup/filters.js';
 
 const SYSTEM_DBS = new Set(['information_schema', 'performance_schema', 'sys', 'mysql']);
@@ -50,6 +50,13 @@ async function dumpArgs(conn, db, opts, extra = []) {
   if (!f.maria && conn.type === 'mariadb') args.push('--column-statistics=0');
   for (const t of parseList(opts.exclude_tables)) args.push(`--ignore-table=${db}.${t}`);
   args.push(...extra, ...splitFlags(opts.extra_flags), db);
+  // mysqldump <db> <table>…: only these tables (and their triggers). A missing table fails the backup.
+  const only = includedTables(opts, db);
+  if (only) {
+    const bad = only.find((t) => t.startsWith('-'));
+    if (bad) throw new Error(`Table "${bad}" starts with "-" and cannot be passed to mysqldump: back up the whole database instead`);
+    args.push(...only);
+  }
   return { bin: dump, args, flavor: f };
 }
 

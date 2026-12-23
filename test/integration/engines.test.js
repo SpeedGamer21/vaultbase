@@ -314,6 +314,69 @@ for (const name of ['mysql', 'postgres', 'mongodb']) {
   });
 }
 
+// A table whose name needs quoting, so the chosen names reach every dump tool intact.
+const ODD = {
+  mysql: { create: 'CREATE TABLE `order lines` (id INT PRIMARY KEY); INSERT INTO `order lines` VALUES (1), (2), (3)', drop: 'DROP TABLE `order lines`', schema: '' },
+  mariadb: { create: 'CREATE TABLE `order lines` (id INT PRIMARY KEY); INSERT INTO `order lines` VALUES (1), (2), (3)', drop: 'DROP TABLE `order lines`', schema: '' },
+  postgres: { create: 'CREATE TABLE "order lines" (id int PRIMARY KEY); INSERT INTO "order lines" VALUES (1), (2), (3)', drop: 'DROP TABLE "order lines"', schema: 'public.' },
+  mssql: { create: 'CREATE TABLE [order lines] (id int PRIMARY KEY); INSERT INTO [order lines] VALUES (1), (2), (3)', drop: 'DROP TABLE [order lines]', schema: 'dbo.' },
+};
+for (const name of ['mysql', 'mariadb', 'postgres', 'mssql']) {
+  test(`${name}: plan that backs up only chosen tables`, { skip: !want(name) }, async () => {
+    const e = E[name]; const db = 'part_app';
+    if (name === 'mssql' && !e.logical) return; // logical SQL Server backups need sqlpackage (VB_IT_SQLPACKAGE=1)
+    e.create(db); e.seed(db, 300); e.sql(db, ODD[name].create);
+    const chosen = [ODD[name].schema + 'items', ODD[name].schema + 'order lines'];
+    const sid = await server(name);
+    const listed = await api('GET', `/api/v1/database-servers/${sid}/tables?database=${db}`);
+    for (const t of [...chosen, ODD[name].schema + 'notes']) assert.ok(listed.data.includes(t), `table list has ${t}: ${JSON.stringify(listed.data)}`);
+    const native = await api('POST', '/api/v1/backup-plans', { server_id: sid, databases: [db], volume_ids: [volumeId], strategy: 'native', options: { include_tables: { [db]: chosen } } });
+    assert.equal(native.status, 422, 'native engine logs cannot back up only some tables');
+    const planId = await plan(name, 'delta', { databases: [db], options: { include_tables: { [db]: chosen } } });
+    const preview = await api('POST', `/api/v1/database-servers/${sid}/preview`, { database: db, options: { include_tables: { [db]: chosen } } });
+    assert.match(String(preview.data.command), /order lines/, `preview names the chosen tables: ${JSON.stringify(preview.data)}`);
+
+    const full = await backup(planId, 'full');
+    assert.deepEqual(full.meta.tables, chosen);
+    e.seed(db, 50, 300);
+    const inc = await backup(planId, 'incremental');
+    assert.equal(inc.backup_type, 'incremental');
+    assert.deepEqual(inc.meta.tables, chosen);
+
+    // a whole restore of a partial backup replaces only its tables, even when asked to drop the database
+    e.sql(db, 'DELETE FROM items WHERE id >= 100');
+    e.sql(db, "INSERT INTO notes (id, body) VALUES (1, 'keep')");
+    ok(await restore(inc.id, sid, db, { drop: true }), `${name} partial restore`);
+    assert.equal(e.count(db), 350, 'chosen table is back to the backup');
+    assert.equal(e.count(db, 'order lines'), 3, 'chosen table with an odd name is restored');
+    assert.equal(e.count(db, 'notes'), 1, 'tables outside the backup are left alone');
+
+    // into a new database: only the chosen tables have rows
+    ok(await restore(full.id, sid, 'part_copy', {}), `${name} partial restore into a new database`);
+    assert.equal(e.count('part_copy'), 300);
+    assert.equal(e.count('part_copy', 'order lines'), 3);
+    // SQL Server packages carry every table's structure (empty); the dump engines leave unchosen tables out
+    if (name === 'mssql') assert.equal(e.count('part_copy', 'notes'), 0, 'unchosen table is created empty');
+    else assert.throws(() => e.count('part_copy', 'notes'), 'the table that was not chosen is not in the backup');
+
+    // a chosen table that no longer exists fails the backup instead of being skipped
+    e.sql(db, ODD[name].drop);
+    const r = await api('POST', `/api/v1/backup-plans/${planId}/run`, { type: 'full' });
+    assert.equal(r.status, 202, JSON.stringify(r.data));
+    assert.equal((await waitJob(r.data[0].id)).status, 'failed', 'a dropped chosen table fails the backup');
+    e.sql(db, ODD[name].create);
+
+    if (name === 'mssql') {
+      // the package would align notes with the backup: a column added since (with data) must never be dropped
+      e.sql(db, "ALTER TABLE notes ADD extra nvarchar(50) NULL");
+      e.sql(db, "UPDATE notes SET extra = 'added later'");
+      const drift = await restore(inc.id, sid, db, {});
+      assert.equal(lastNumber(e.sql(db, "SELECT COUNT(*) FROM notes WHERE extra = 'added later'")), 1, `data outside the backup survives (restore ${drift.status}: ${drift.error})`);
+      if (drift.status === 'failed') assert.match(drift.error, /changed since this backup/);
+    }
+  });
+}
+
 for (const name of ['redis', 'valkey']) {
   test(`${name}: key-pattern restore`, { skip: !want(name) }, async () => {
     const e = E[name];

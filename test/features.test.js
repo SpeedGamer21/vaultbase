@@ -13,6 +13,9 @@ import {
 import { linearForecast, reconstructSeries } from '../src/forecast.js';
 import { stopsInside, restorableElsewhere } from '../src/jobs/pitr-rules.js';
 import { Throttle, rateOf } from '../src/storage/throttle.js';
+import { normalizeIncludedTables, includedTables, MAX_INCLUDED_TABLES } from '../src/drivers/common.js';
+import { pgTablePattern } from '../src/drivers/postgres.js';
+import mssql, { mssqlTableName } from '../src/drivers/mssql.js';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-feat-'));
 const tmp = (name, body) => { const f = path.join(dir, name); if (body !== undefined) fs.writeFileSync(f, body); return f; };
@@ -206,4 +209,51 @@ test('drills only pick restore points that restore under another name', () => {
   assert.equal(restorableElsewhere({ method: 'native', backup_type: 'incremental', meta: { format: 'mssql-native', kind: 'log' } }, false), true, 'SQL Server moves files on restore');
   assert.equal(restorableElsewhere({ method: 'delta', backup_type: 'incremental', meta: {} }, true), true);
   assert.equal(restorableElsewhere({ method: 'snapshot', backup_type: 'snapshot', meta: { format: 'pg-physical' } }, false), false);
+});
+
+test('plan table selection is normalized and validated', () => {
+  assert.equal(normalizeIncludedTables(undefined, ['app']), null);
+  assert.equal(normalizeIncludedTables({ app: [] }, ['app']), null, 'an empty list means the whole database');
+  assert.deepEqual(normalizeIncludedTables({ app: [' orders ', 'orders', 'public.items'], gone: ['x'] }, ['app']), { app: ['orders', 'public.items'] },
+    'trimmed, deduplicated, databases outside the plan dropped');
+  assert.throws(() => normalizeIncludedTables(['orders'], ['app']), /must be an object/);
+  assert.throws(() => normalizeIncludedTables({ app: 'orders' }, ['app']), /list of table names/);
+  assert.throws(() => normalizeIncludedTables({ app: ['ok', ''] }, ['app']), /invalid table name/);
+  assert.throws(() => normalizeIncludedTables({ app: ['a\nb'] }, ['app']), /invalid table name/);
+  assert.throws(() => normalizeIncludedTables({ app: Array.from({ length: MAX_INCLUDED_TABLES + 1 }, (_, i) => 't' + i) }, ['app']), /Too many tables/);
+  assert.throws(() => normalizeIncludedTables({ app: Array.from({ length: 200 }, (_, i) => 'x'.repeat(150) + i) }, ['app']), /Too many tables/, 'command line length is capped too');
+  assert.deepEqual(includedTables({ include_tables: { app: ['orders'] } }, 'app'), ['orders']);
+  assert.equal(includedTables({ include_tables: { app: ['orders'] } }, 'other'), null);
+  assert.equal(includedTables({}, 'app'), null);
+});
+
+test('PostgreSQL table names become literal pg_dump patterns', () => {
+  assert.equal(pgTablePattern('public.orders'), '"public"."orders"');
+  assert.equal(pgTablePattern('orders'), '"orders"');
+  assert.equal(pgTablePattern('sales.Order*Items'), '"sales"."Order*Items"', 'pattern characters are quoted');
+  assert.equal(pgTablePattern('s.we"ird.name'), '"s"."we""ird.name"', 'quotes doubled, split at the first dot');
+});
+
+test('SQL Server extracts data of every table, or only the chosen ones', async () => {
+  assert.equal(mssqlTableName('dbo.orders'), '[dbo].[orders]');
+  assert.equal(mssqlTableName('orders'), '[dbo].[orders]', 'unqualified names are in dbo');
+  assert.equal(mssqlTableName('sales.order lines'), '[sales].[order lines]');
+  assert.equal(mssqlTableName('sales.we]ird.x'), '[sales].[we]]ird.x]', 'closing brackets doubled, split at the first dot');
+  const conn = { host: 'db', port: 1433, username: 'sa', password: 'pw', options: {} };
+  const all = await mssql.preview(conn, 'app', {});
+  assert.match(all, /\/p:ExtractAllTableData=true/);
+  assert.doesNotMatch(all, /TableData=\[/);
+  const some = await mssql.preview(conn, 'app', { include_tables: { app: ['dbo.items', 'sales.order lines'], other: ['dbo.x'] } });
+  assert.match(some, /\/p:ExtractAllTableData=false/);
+  assert.doesNotMatch(some, /ExtractAllTableData=true/);
+  assert.match(some, /\/p:TableData=\[dbo\]\.\[items\]/);
+  assert.match(some, /"\/p:TableData=\[sales\]\.\[order lines\]"/, 'quoted in the preview because of the space');
+  assert.doesNotMatch(some, /\[x\]/, 'other databases of the plan are not mixed in');
+  assert.doesNotMatch(some, /pw/, 'password masked');
+  assert.match(await mssql.preview(conn, 'other', { include_tables: { app: ['dbo.items'] } }), /ExtractAllTableData=true/, 'a database without a choice is backed up whole');
+});
+
+test('a partial SQL Server backup refuses to drop the target database', async () => {
+  const ctx = { log() {}, tmp: () => path.join(dir, 'never') };
+  await assert.rejects(mssql.restore({}, 'app', 'x.dacpac', ctx, { drop: true }, { tables: ['dbo.items'] }), /must not drop/);
 });

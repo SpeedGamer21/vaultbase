@@ -10,7 +10,7 @@ import {
   writeArtifact, decodeArtifact, reconstruct, compressionExt, writeManifestFile, readManifestFile,
 } from './artifact.js';
 import { compare } from './filters.js';
-import { readOnlySql, parseList } from '../drivers/common.js';
+import { readOnlySql, parseList, includedTables } from '../drivers/common.js';
 
 const sleep = (ms, signal) => new Promise((r, j) => {
   const t = setTimeout(r, ms);
@@ -90,9 +90,13 @@ export async function executeBackup(p, { log, signal, progress } = {}) {
     }
 
     const opts = { ...(p.plan_options || {}) };
+    // Engine logs (binlog, WAL, oplog) carry every table, so they cannot be replayed onto a partial dump.
+    const only = includedTables(opts, p.database);
+    if (only && method === 'native') throw new Error('A plan that backs up only some tables needs the delta strategy: engine logs always cover the whole database');
     const tmpOut = ctx.tmp('artifact');
     let meta = {};
     ctx.log('info', `Starting ${type} backup of ${p.database} (${method})`);
+    if (only) ctx.log('info', `Backing up ${only.length} selected table(s): ${only.slice(0, 20).join(', ')}${only.length > 20 ? ', …' : ''}`);
     const res = await withConnection(p.server, p.ssh, ctx, (conn) => writeArtifact({
       outFile: tmpOut, compression: p.compression, compressionLevel: p.compression_level, encrypt: p.encrypted, encryptionKey: p.encryption_key || config.backup.encryptionKey,
       mode, reference,
@@ -103,6 +107,9 @@ export async function executeBackup(p, { log, signal, progress } = {}) {
         else if (method === 'native') meta = await driver.native.increment(conn, p.database, { kind: type, parentMeta: p.chain.parent?.meta, baseMeta: p.chain.base?.meta }, out, ctx, opts);
         else meta = await driver.dump(conn, p.database, out, ctx, opts);
         meta = meta || {};
+        // Snapshots (xtrabackup, pg_basebackup, SQL Server COPY_ONLY/.bacpac) copy everything: only dumps are partial.
+        if (only && (method === 'dump' || method === 'delta' || meta.format === 'sql')) meta.tables = only;
+        else if (only && method === 'snapshot') ctx.log('info', 'Snapshots copy the whole database: the table selection does not apply');
         if (!extOverride) extOverride = meta.ext || driver.ext(conn);
       },
     }));
@@ -181,6 +188,12 @@ async function restoreInto(p, driver, conn, ctx) {
   if (opts.stop_at && !(m.kind === 'native' && driver.native?.pitr)) {
     ctx.log('warn', 'This restore point has no engine log to stop inside: restoring the whole restore point');
     delete opts.stop_at;
+  }
+  // A partial backup holds only some tables: dropping the target database would lose every other table. The dump
+  // drops and recreates each table it contains, so the rest of the database is left as it is.
+  if (target.meta?.tables?.length && opts.drop !== false) {
+    ctx.log('info', `This backup holds ${target.meta.tables.length} selected table(s): replacing only those tables, the database is not dropped`);
+    opts.drop = false;
   }
   ctx.log('info', `Restoring into ${p.server.name} / ${p.target_database}`);
   if (selective) {

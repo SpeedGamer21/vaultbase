@@ -6,6 +6,40 @@ import { run } from '../proc.js';
 export const splitFlags = (s) => (s ? String(s).match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g)?.map((a) => a.replace(/^["']|["']$/g, '')) || [] : []);
 export const parseList = (s) => (Array.isArray(s) ? s : String(s || '').split(/[\n,]/)).map((x) => x.trim()).filter(Boolean).slice(0, 200);
 
+// Table names go on the dump command line, and Windows caps a command line at 32,767 characters.
+export const MAX_INCLUDED_TABLES = 1000;
+const MAX_INCLUDED_CHARS = 20000;
+
+/**
+ * Tables a plan backs up from one database: plan option include_tables = { "<database>": ["t1", "schema.t2"] }.
+ * Returns null when the whole database is backed up (no entry, or an empty one).
+ */
+export function includedTables(opts, db) {
+  const list = opts?.include_tables?.[db];
+  return Array.isArray(list) && list.length ? list : null;
+}
+
+/**
+ * Validate and normalize include_tables for a plan: keeps only the plan's databases, drops empty entries and
+ * duplicates. Returns the cleaned map, or null when no database is restricted. Throws an Error with a user message.
+ */
+export function normalizeIncludedTables(value, databases) {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value !== 'object' || Array.isArray(value)) throw new Error('include_tables must be an object: { "<database>": ["table", …] }');
+  const out = {};
+  for (const [db, list] of Object.entries(value)) {
+    if (!databases.includes(db)) continue;
+    if (!Array.isArray(list)) throw new Error(`include_tables["${db}"] must be a list of table names`);
+    const names = [...new Set(list.map((t) => (typeof t === 'string' ? t.trim() : '')))];
+    if (names.some((t) => !t || t.length > 255 || /[\0\r\n]/.test(t))) throw new Error(`include_tables["${db}"] has an empty or invalid table name`);
+    if (names.length > MAX_INCLUDED_TABLES || names.join(' ').length > MAX_INCLUDED_CHARS) {
+      throw new Error(`Too many tables selected in "${db}" (at most ${MAX_INCLUDED_TABLES}, ${MAX_INCLUDED_CHARS} characters in all): back up the whole database and exclude tables instead`);
+    }
+    if (names.length) out[db] = names;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
 /** Copy a file into an (un-ended) writable, honouring backpressure. */
 export async function pipeFileInto(file, out) {
   await pipeline(fs.createReadStream(file, { highWaterMark: 1024 * 1024 }), async function* (src) {
